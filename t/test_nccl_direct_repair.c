@@ -189,10 +189,21 @@ static bool check_swrr_proto_invariants(void)
         }
         tx_send_pkt_single(comm, &thdr, sizeof(thdr), NULL, 0u);
     }
-    uint32_t tail_p0 = drain_fd_pkts(rx_fds[0]);
-    for (int i = 1; i < 4; i++)
-        (void)drain_fd_pkts(rx_fds[i]);
-    ok = ok && (tail_p0 == 0u) && (data_probes_p0 >= 62u);
+    uint32_t tail_rx[4];
+    for (int i = 0; i < 4; i++)
+        tail_rx[i] = drain_fd_pkts(rx_fds[i]);
+    ok = ok && (tail_rx[0] == 0u) && (tail_rx[1] >= 21u) && (tail_rx[2] >= 21u) && (tail_rx[3] >= 21u) && (data_probes_p0 >= 62u);
+
+    /* PKT_TAIL must rotate evenly across eligible ports following a contiguous evicted run */
+    swrr_ring_init(&comm->swrr_ring, 4u, 0ULL);
+    comm->loss_evicted_mask = 0u;
+    comm->tail_port_cursor = 0u;
+    comm->has_nonuniform_weights = swrr_ring_update(&comm->swrr_ring, 0u, 0x3u, &comm->loss_evicted_mask, 0u, false);
+    for (uint32_t t = 0u; t < 16u; t++)
+        tx_send_pkt_single(comm, &thdr, sizeof(thdr), NULL, 0u);
+    for (int i = 0; i < 4; i++)
+        tail_rx[i] = drain_fd_pkts(rx_fds[i]);
+    ok = ok && (tail_rx[0] == 0u) && (tail_rx[1] == 0u) && (tail_rx[2] == 8u) && (tail_rx[3] == 8u);
 
     /* a single probe packet on port 0 must only be credited once across SACK/HARQ_IR/DONE */
     swrr_ring_init(&comm->swrr_ring, 4u, 0ULL);

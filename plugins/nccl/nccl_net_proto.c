@@ -924,23 +924,29 @@ static uint32_t tx_pick_tail_port(vxfec_send_comm_t *comm)
     const uint32_t n = comm->num_ports;
     if (n <= 1u)
         return 0u;
-    const uint32_t start = comm->tail_port_cursor++;
-    if (!comm->has_nonuniform_weights && comm->loss_evicted_mask == 0u)
-        return comm->swrr_ring.perm[start % n];
+    const uint32_t start = comm->tail_port_cursor % n;
+    if (!comm->has_nonuniform_weights && comm->loss_evicted_mask == 0u) {
+        comm->tail_port_cursor = (start + 1u < n) ? (start + 1u) : 0u;
+        return comm->swrr_ring.perm[start];
+    }
     const uint16_t unif_w = (uint16_t)(comm->swrr_ring.m / n);
-    uint32_t fallback = comm->swrr_ring.perm[start % n];
+    uint32_t fallback_slot = start;
     bool have_non_evicted = false;
     for (uint32_t k = 0u; k < n; k++) {
-        uint32_t p = comm->swrr_ring.perm[(start + k) % n];
+        uint32_t slot = (start + k) % n;
+        uint32_t p = comm->swrr_ring.perm[slot];
         bool evicted = (p < 32u) && (((comm->loss_evicted_mask >> p) & 1u) != 0u);
-        if (!evicted && comm->swrr_ring.w[p] >= unif_w)
+        if (!evicted && comm->swrr_ring.w[p] >= unif_w) {
+            comm->tail_port_cursor = (slot + 1u < n) ? (slot + 1u) : 0u;
             return p;
+        }
         if (!evicted && !have_non_evicted) {
-            fallback = p;
+            fallback_slot = slot;
             have_non_evicted = true;
         }
     }
-    return fallback;
+    comm->tail_port_cursor = (fallback_slot + 1u < n) ? (fallback_slot + 1u) : 0u;
+    return comm->swrr_ring.perm[fallback_slot];
 }
 
 static void tx_send_pkt_single(vxfec_send_comm_t *comm, const void *hdr, size_t hdr_len, const void *payload, size_t pay_len)
