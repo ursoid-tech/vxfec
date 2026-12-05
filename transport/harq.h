@@ -514,36 +514,38 @@ static inline void swrr_ring_renorm_q(swrr_ring_t *r, uint32_t prefer_skip_mask,
         cur_sum += r->q_w[i];
     }
 
-    /* water-fill healthy paths up to cap_q, then ~hard_hot_mask up to cap_q, then uncapped
-     * ~pinned_mask and ~unprobed_pinned_mask so unprobed loss-evicted paths stay at floor */
-    const uint32_t pass_masks[7] = {
-        prefer_skip_mask, prefer_skip_mask, hard_hot_mask, hard_hot_mask, pinned_mask, unprobed_pinned_mask, 0u};
-    const uint32_t pass_caps[7] = {cap_q, cap_q, cap_q, cap_q, tot, tot, tot};
-    for (int pass = 0; pass < 7 && cur_sum < tot; pass++) {
+    /* water-fill healthy paths up to cap_q, then relax cap_q on healthy paths before
+     * spilling to congested or loss-pinned tiers */
+    const uint32_t pass_masks[8] = {prefer_skip_mask, prefer_skip_mask, hard_hot_mask,        hard_hot_mask,
+                                    pinned_mask,      pinned_mask,      unprobed_pinned_mask, 0u};
+    const uint32_t pass_caps[8] = {cap_q, tot, cap_q, tot, cap_q, tot, tot, tot};
+    for (int pass = 0; pass < 8 && cur_sum < tot; pass++) {
         uint32_t mask = pass_masks[pass];
         uint32_t pass_cap = pass_caps[pass];
-        uint32_t cnt = 0u;
-        for (uint32_t i = 0u; i < n; i++) {
-            if (((mask >> i) & 1u) == 0u && r->q_w[i] < pass_cap)
-                cnt++;
-        }
-        if (cnt == 0u)
-            continue;
-        uint64_t rem_need = (uint64_t)tot - cur_sum;
-        uint32_t add_each = (uint32_t)(rem_need / cnt);
-        uint32_t add_rem = (uint32_t)(rem_need % cnt);
-        for (uint32_t k = 0u; k < n && cur_sum < tot; k++) {
-            uint32_t i = r->perm[k];
-            if (((mask >> i) & 1u) != 0u || r->q_w[i] >= pass_cap)
-                continue;
-            uint32_t inc = add_each + ((add_rem > 0u) ? 1u : 0u);
-            if (add_rem > 0u)
-                add_rem--;
-            uint32_t room = pass_cap - r->q_w[i];
-            if (inc > room)
-                inc = room;
-            r->q_w[i] += inc;
-            cur_sum += inc;
+        while (cur_sum < tot) {
+            uint32_t cnt = 0u;
+            for (uint32_t i = 0u; i < n; i++) {
+                if (((mask >> i) & 1u) == 0u && r->q_w[i] < pass_cap)
+                    cnt++;
+            }
+            if (cnt == 0u)
+                break;
+            uint64_t rem_need = (uint64_t)tot - cur_sum;
+            uint32_t add_each = (uint32_t)(rem_need / cnt);
+            uint32_t add_rem = (uint32_t)(rem_need % cnt);
+            for (uint32_t k = 0u; k < n && cur_sum < tot; k++) {
+                uint32_t i = r->perm[k];
+                if (((mask >> i) & 1u) != 0u || r->q_w[i] >= pass_cap)
+                    continue;
+                uint32_t inc = add_each + ((add_rem > 0u) ? 1u : 0u);
+                if (add_rem > 0u)
+                    add_rem--;
+                uint32_t room = pass_cap - r->q_w[i];
+                if (inc > room)
+                    inc = room;
+                r->q_w[i] += inc;
+                cur_sum += inc;
+            }
         }
     }
 

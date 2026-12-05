@@ -54,6 +54,7 @@ typedef struct {
     bool is_hip;
     void *gpu_dl;
     void *ccl_dl;
+    int (*get_device_count)(int *);
     int (*set_device)(int);
     int (*dev_by_pci)(int *, const char *);
     int (*malloc_dev)(void **, size_t);
@@ -188,6 +189,7 @@ static bool load_gpu_ccl(gpu_ccl_api_t *api, bool cuda_only)
         if (api->ccl_dl) {
             api->backend_name = "ROCm HIP + RCCL";
             api->is_hip = true;
+            api->get_device_count = dlsym(api->gpu_dl, "hipGetDeviceCount");
             api->set_device = dlsym(api->gpu_dl, "hipSetDevice");
             api->dev_by_pci = dlsym(api->gpu_dl, "hipDeviceGetByPCIBusId");
             api->malloc_dev = dlsym(api->gpu_dl, "hipMalloc");
@@ -214,6 +216,7 @@ static bool load_gpu_ccl(gpu_ccl_api_t *api, bool cuda_only)
             if (api->ccl_dl) {
                 api->backend_name = "CUDA + NCCL";
                 api->is_hip = false;
+                api->get_device_count = dlsym(api->gpu_dl, "cudaGetDeviceCount");
                 api->set_device = dlsym(api->gpu_dl, "cudaSetDevice");
                 api->dev_by_pci = dlsym(api->gpu_dl, "cudaDeviceGetByPCIBusId");
                 api->malloc_dev = dlsym(api->gpu_dl, "cudaMalloc");
@@ -890,6 +893,7 @@ int main(int argc, char **argv)
     bool train_step = false;
     bool clos_fabric = false;
     bool no_sgemm = false;
+    bool print_gpu_count = false;
     bool max_mb_set = false;
     bool nranks_set = false;
     enum demo_profile { PROFILE_STANDARD, PROFILE_B200, PROFILE_H200 } profile_id = PROFILE_STANDARD;
@@ -954,6 +958,8 @@ int main(int argc, char **argv)
             clos_fabric = true;
         else if (strcmp(argv[i], "--no-sgemm") == 0)
             no_sgemm = true;
+        else if (strcmp(argv[i], "--print-gpu-count") == 0)
+            print_gpu_count = true;
         else if (strcmp(argv[i], "--b200-four-case") == 0 || strcmp(argv[i], "--h200-four-case") == 0) {
             enum demo_profile requested = strcmp(argv[i], "--h200-four-case") == 0 ? PROFILE_H200 : PROFILE_B200;
             if (profile_id != PROFILE_STANDARD && profile_id != requested) {
@@ -991,6 +997,15 @@ int main(int argc, char **argv)
     }
 
     const bool four_case = profile_id != PROFILE_STANDARD;
+    if (print_gpu_count) {
+        gpu_ccl_api_t api;
+        int cnt = 0;
+        if (load_gpu_ccl(&api, four_case) && api.get_device_count && api.get_device_count(&cnt) == 0 && cnt > 0)
+            printf("%d\n", cnt);
+        else
+            puts("0");
+        return 0;
+    }
     const char *model = profile_id == PROFILE_H200 ? "H200" : "B200";
     const char *four_case_profile = profile_id == PROFILE_H200 ? "h200-four-case" : "b200-four-case";
     if (train_step && four_case) {

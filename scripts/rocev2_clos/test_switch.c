@@ -169,6 +169,22 @@ int main(void)
         assert(should_mark_wred_ecn(&wred_q));
     free(wred_q.ring);
 
+    /* WRED at P_max=100% must still ramp linearly across [K_min, K_max) (~50% at midpoint) */
+    switch_port_q_t wred_full_q;
+    init_port_q_wred(&wred_full_q, 1000.0, 160u, 32u, 96u, 1000000u, 200u, t0);
+    wred_full_q.q_bytes = 32u * 1024u;
+    for (unsigned i = 0; i < 2000u; i++)
+        assert(!should_mark_wred_ecn(&wred_full_q));
+    wred_full_q.q_bytes = 64u * 1024u;
+    unsigned mid_full_marks = 0u;
+    for (unsigned i = 0; i < 2000u; i++)
+        mid_full_marks += should_mark_wred_ecn(&wred_full_q) ? 1u : 0u;
+    assert(mid_full_marks >= 900u && mid_full_marks <= 1100u);
+    wred_full_q.q_bytes = 96u * 1024u;
+    for (unsigned i = 0; i < 2000u; i++)
+        assert(should_mark_wred_ecn(&wred_full_q));
+    free(wred_full_q.ring);
+
     puts("PASS: retryable sends retain frames; fatal/short sends invalidate telemetry; BDP delay & WRED ECN verified");
     return 0;
 }

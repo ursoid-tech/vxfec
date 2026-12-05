@@ -234,7 +234,7 @@ static bool should_mark_wred_ecn(switch_port_q_t *q)
 {
     if (q->ecn_min_bytes == 0u || q->q_bytes < q->ecn_min_bytes)
         return false;
-    if (q->q_bytes >= q->ecn_max_bytes || q->ecn_max_bytes <= q->ecn_min_bytes || q->ecn_pmax_ppm >= 1000000u)
+    if (q->q_bytes >= q->ecn_max_bytes || q->ecn_max_bytes <= q->ecn_min_bytes)
         return true;
     if (q->ecn_pmax_ppm == 0u)
         return false;

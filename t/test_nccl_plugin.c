@@ -448,6 +448,33 @@ static bool test_harq_math(void)
             return false;
     }
 
+    /* relaxing cap_q when > n - 4 paths are ECN-marked must keep congested paths excluded */
+    swrr_ring_init(&sr, 8u, 0ULL);
+    uint32_t pin_ecn = 0u;
+    (void)swrr_ring_update(&sr, 0x7Fu, 0u, &pin_ecn, 0u, false);
+    if (pin_ecn != 0u || sr.w[7] != 72u || sr.q_w[7] != 72u * SWRR_RING_Q_UNIT)
+        return false;
+    for (uint32_t i = 0u; i < 7u; i++) {
+        if (sr.w[i] != 8u || sr.q_w[i] != 8u * SWRR_RING_Q_UNIT)
+            return false;
+    }
+    for (int round = 0; round < 3; round++)
+        (void)swrr_ring_update(&sr, 0x7Fu, 0u, &pin_ecn, 0u, false);
+    if (sr.w[7] != 121u)
+        return false;
+    for (uint32_t i = 0u; i < 7u; i++) {
+        if (sr.w[i] != 1u || sr.q_w[i] != SWRR_RING_Q_UNIT)
+            return false;
+    }
+    /* clean ACK recovery must step congested paths by 1 slot without dumping cap_q excess onto them */
+    (void)swrr_ring_update(&sr, 0u, 0u, &pin_ecn, 0u, true);
+    if (sr.w[7] != 114u)
+        return false;
+    for (uint32_t i = 0u; i < 7u; i++) {
+        if (sr.w[i] != 2u || sr.q_w[i] != 2u * SWRR_RING_Q_UNIT)
+            return false;
+    }
+
     /* stale loss pins must clear when water-filling lifts a cleanly probed port >= target_q */
     swrr_ring_init(&sr, 4u, 0ULL);
     uint32_t stale_pin = 0u;

@@ -395,7 +395,7 @@ read_stat_val() {
 }
 
 check_spine_health() {
-    local s n
+    local s n nic_cnt="${NIC_COUNT:-0}"
     for ((s = 0; s < NUM_SPINES; s++)); do
         if ! kill -0 "${SPINE_PIDS[s]}" 2>/dev/null ||
            [[ "$(read_stat_val "$WORK_TMP/spine${s}.stats" valid)" != 1 ]]; then
@@ -403,7 +403,7 @@ check_spine_health() {
             return 1
         fi
     done
-    for ((n = 0; n < NIC_COUNT; n++)); do
+    for ((n = 0; n < nic_cnt; n++)); do
         if ! kill -0 "${NIC_PIDS[n]}" 2>/dev/null ||
            [[ "$(read_stat_val "$WORK_TMP/nic${n}.stats" valid)" != 1 ]]; then
             echo "ERROR: host shaper nic$n exited or reported invalid packet forwarding" >&2
@@ -422,20 +422,14 @@ monitor_case() {
 
 check_spine_health
 
-# Detect available compute GPUs so multi-GPU hosts map 1 GPU per rank and single-GPU hosts avoid 4-way SGEMM time-slicing
+# Query runtime-visible compute GPUs so ordinals match CUDA/HIP visibility masks and ignore non-compute DRM nodes
 detect_gpu_count() {
-    local nv_devs=() render_devs=() drm_cards=()
-    shopt -s nullglob
-    nv_devs=(/dev/nvidia[0-9]*)
-    render_devs=(/dev/dri/renderD[0-9]*)
-    drm_cards=(/sys/class/drm/card[0-9]*)
-    shopt -u nullglob
-    if [[ "${#nv_devs[@]}" -gt 0 ]]; then
-        echo "${#nv_devs[@]}"
-    elif [[ "${#render_devs[@]}" -gt 0 ]]; then
-        echo "${#render_devs[@]}"
+    local cnt
+    cnt="$("$ROOT_DIR/demo_nccl_e2e" --print-gpu-count 2>/dev/null || true)"
+    if [[ "$cnt" =~ ^[0-9]+$ ]]; then
+        echo "$cnt"
     else
-        echo "${#drm_cards[@]}"
+        echo 0
     fi
 }
 

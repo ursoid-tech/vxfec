@@ -109,6 +109,8 @@ sleep 10 & rank=$!
 trap 'kill "$spine" "$rank" 2>/dev/null || true; wait 2>/dev/null || true' EXIT
 NUM_SPINES=1
 SPINE_PIDS=("$spine")
+NIC_COUNT=0
+NIC_PIDS=()
 printf 'stat_seq=1 valid=0\n' > "$WORK_TMP/spine0.stats"
 ''' + launcher_functions('read_stat_val', 'check_spine_health', 'monitor_case') + '''
 if monitor_case "$rank"; then exit 2; fi
@@ -117,6 +119,28 @@ if wait "$rank"; then exit 3; fi
             result = subprocess.run(['bash', '-c', script, 'health-test', directory], capture_output=True, text=True, timeout=3)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('invalid packet forwarding', result.stderr)
+
+    def test_invalid_host_shaper_stops_waiting_ranks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script = '''set -eu
+WORK_TMP="$1"
+sleep 10 & spine=$!
+sleep 10 & nic=$!
+sleep 10 & rank=$!
+trap 'kill "$spine" "$nic" "$rank" 2>/dev/null || true; wait 2>/dev/null || true' EXIT
+NUM_SPINES=1
+SPINE_PIDS=("$spine")
+NIC_COUNT=1
+NIC_PIDS=("$nic")
+printf 'stat_seq=1 valid=1\n' > "$WORK_TMP/spine0.stats"
+printf 'stat_seq=1 valid=0\n' > "$WORK_TMP/nic0.stats"
+''' + launcher_functions('read_stat_val', 'check_spine_health', 'monitor_case') + '''
+if monitor_case "$rank"; then exit 2; fi
+if wait "$rank"; then exit 3; fi
+'''
+            result = subprocess.run(['bash', '-c', script, 'nic-health-test', directory], capture_output=True, text=True, timeout=3)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('host shaper nic0 exited or reported invalid packet forwarding', result.stderr)
 
     def test_snapshot_waits_for_fresh_valid_statistics(self):
         import tempfile
@@ -132,6 +156,8 @@ printf 'stat_seq=1 valid=1\n' > "$WORK_TMP/spine0.stats"
 trap 'kill "$spine" 2>/dev/null || true; wait 2>/dev/null || true' EXIT
 NUM_SPINES=1
 SPINE_PIDS=("$spine")
+NIC_COUNT=0
+NIC_PIDS=()
 while [[ ! -f "$WORK_TMP/ready" ]]; do sleep 0.005; done
 ''' + launcher_functions('read_stat_val', 'check_spine_health', 'flush_spine_stats') + '''
 flush_spine_stats
@@ -139,6 +165,25 @@ flush_spine_stats
 '''
             result = subprocess.run(['bash', '-c', script, 'snapshot-test', directory], capture_output=True, text=True, timeout=8)
             self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class GpuCountTest(unittest.TestCase):
+    def test_detect_gpu_count_queries_runtime_visible_devices(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            demo = root / 'demo_nccl_e2e'
+            demo.write_text('#!/usr/bin/env bash\n'
+                            '[[ "$*" == "--print-gpu-count" ]] || exit 2\n'
+                            'printf "%s\\n" "$MOCK_GPU_OUT"\n'
+                            'exit "${MOCK_GPU_STATUS:-0}"\n')
+            demo.chmod(0o755)
+            script = 'set -eu\nROOT_DIR="$1"\n' + launcher_functions('detect_gpu_count') + '\ndetect_gpu_count\n'
+            for mock_out, status, expected in (('1', '0', '1'), ('3', '0', '3'), ('0', '0', '0'), ('error', '1', '0')):
+                res = subprocess.run(['bash', '-c', script, 'gpu-test', directory],
+                                     env={'PATH': '/usr/bin:/bin', 'MOCK_GPU_OUT': mock_out, 'MOCK_GPU_STATUS': status},
+                                     capture_output=True, text=True, timeout=3)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stdout.strip(), expected)
 
 
 if __name__ == '__main__': unittest.main()
