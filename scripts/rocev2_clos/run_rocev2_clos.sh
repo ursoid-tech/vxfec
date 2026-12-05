@@ -2,11 +2,11 @@
 #
 # run_rocev2_clos.sh — Local Multi-Spine 2-Leaf / N-Spine L3 ECMP Clos + Soft-RoCEv2 (rdma_rxe) Benchmark
 #
-# Default Topology (8 Spines = 14 Namespaces, MTU 9000 Jumbo Frames, Linux fib_multipath_hash_policy=1 L4 ECMP):
+# Default Topology (8 Spines, MTU 9000 Jumbo Frames, Linux fib_multipath_hash_policy=1 L4 ECMP):
 #
-#   [vxf_h0: 10.10.0.2] ──┐                    ┌── [vxf_spine0..7] (8x Parallel Clos Spines, E-core pinned) ──┐                    ┌── [vxf_h2: 10.10.2.2]
-#                         ├── [vxf_leaf0 ECMP] ┤      * 1 Hot Spine (Elephant Collision)                      ├── [vxf_leaf1 ECMP] ┤
-#   [vxf_h1: 10.10.1.2] ──┘                    └      * 7 Clean Spines (87.5% Open Bisection)               ──┘                    └── [vxf_h3: 10.10.3.2]
+#   [vxf_h0:   10.10.0.2] ──┐                    ┌── [vxf_spine0..7] (8x Parallel Clos Spines, E-core pinned) ──┐                    ┌── [vxf_h2:   10.10.2.2]
+#   [vxf_h1:   10.10.1.2] ──┼── [vxf_leaf0 ECMP] ┤      * 1 Hot Spine (Elephant Collision)                      ├── [vxf_leaf1 ECMP] ┼── [vxf_h3:   10.10.3.2]
+#   [vxf_ele0: 10.10.10.2] ─┘                    └      * 7 Clean Spines (87.5% Open Bisection)               ──┘                    └── [vxf_ele1: 10.10.11.2]
 #
 # Modes:
 #   1. Unprivileged (default, $0/zero-sudo via `unshare -Urnm`):
@@ -147,6 +147,9 @@ NIC_COUNT=0
 ELEPHANT_PIDS=()
 HOST_SHAPER_KIND="unshaped"
 ALL_NS=(vxf_h0 vxf_h1 vxf_h2 vxf_h3 vxf_leaf0 vxf_leaf1)
+if [[ "$ELEPHANT_MBPS" -gt 0 ]]; then
+    ALL_NS+=(vxf_ele0 vxf_ele1)
+fi
 created_namespaces=()
 for ((s = 0; s < NUM_SPINES; s++)); do
     ALL_NS+=("vxf_spine${s}")
@@ -225,6 +228,10 @@ setup_router_ns() {
 for h in vxf_h0 vxf_h1 vxf_h2 vxf_h3; do
     disable_rp_filter "$h"
 done
+if [[ "$ELEPHANT_MBPS" -gt 0 ]]; then
+    disable_rp_filter vxf_ele0
+    disable_rp_filter vxf_ele1
+fi
 setup_router_ns vxf_leaf0
 setup_router_ns vxf_leaf1
 
@@ -311,6 +318,26 @@ wire_host 1 vxf_leaf0 1
 wire_host 2 vxf_leaf1 2
 wire_host 3 vxf_leaf1 3
 
+# Wire dedicated cross-rack elephant endpoints directly to Leaf0/Leaf1 so background
+# spine cross-traffic does not consume Rank 0/Rank 2's shaped host NICs.
+wire_elephant_host() {
+    local e_ns="$1" leaf_ns="$2" l_if="$3" subnet="$4"
+    ip link add eth0 netns "$e_ns" type veth peer name "$l_if" netns "$leaf_ns"
+    ip -n "$e_ns" link set eth0 mtu 9000 up
+    ip -n "$leaf_ns" link set "$l_if" mtu 9000 up
+    disable_link_offloads "$e_ns" eth0
+    disable_link_offloads "$leaf_ns" "$l_if"
+    ip -n "$e_ns" addr add "10.10.${subnet}.2/24" dev eth0
+    ip -n "$leaf_ns" addr add "10.10.${subnet}.1/24" dev "$l_if"
+    ip -n "$e_ns" route add default via "10.10.${subnet}.1" dev eth0
+    ip netns exec "$e_ns" sysctl -qw net.ipv4.conf.eth0.rp_filter=0
+    ip netns exec "$leaf_ns" sysctl -qw "net.ipv4.conf.${l_if}.rp_filter=0"
+}
+if [[ "$ELEPHANT_MBPS" -gt 0 ]]; then
+    wire_elephant_host vxf_ele0 vxf_leaf0 l_ele0 10
+    wire_elephant_host vxf_ele1 vxf_leaf1 l_ele1 11
+fi
+
 # Wire Leaf0 <-> Spine[0..N-1] <-> Leaf1
 NH_LEAF0=()
 NH_LEAF1=()
@@ -338,10 +365,10 @@ for ((s = 0; s < NUM_SPINES; s++)); do
 done
 
 # Equal-Cost Multi-Path (ECMP) routes on Leaf0 & Leaf1 across all N Spines
-for dst_sub in 2 3; do
+for dst_sub in 2 3 11; do
     ip -n vxf_leaf0 route replace "10.10.${dst_sub}.0/24" "${NH_LEAF0[@]}"
 done
-for dst_sub in 0 1; do
+for dst_sub in 0 1 10; do
     ip -n vxf_leaf1 route replace "10.10.${dst_sub}.0/24" "${NH_LEAF1[@]}"
 done
 
@@ -368,9 +395,12 @@ sleep 0.2
 # Warm up ARP across Leaf0 <-> Leaf1 <-> Hosts
 ip netns exec vxf_h0 ping -c 1 -W 2 10.10.2.2 >/dev/null
 ip netns exec vxf_h1 ping -c 1 -W 2 10.10.3.2 >/dev/null
+if [[ "$ELEPHANT_MBPS" -gt 0 ]]; then
+    ip netns exec vxf_ele0 ping -c 1 -W 2 10.10.11.2 >/dev/null
+fi
 
 flush_spine_stats() {
-    local s before current task_deadline
+    local s n nic_cnt="${NIC_COUNT:-0}" before current task_deadline
     for ((s = 0; s < NUM_SPINES; s++)); do
         before="$(read_stat_val "$WORK_TMP/spine${s}.stats" stat_seq)"
         [[ "$before" =~ ^[0-9]+$ ]] || return 1
@@ -382,6 +412,22 @@ flush_spine_stats() {
             if [[ "$current" =~ ^[0-9]+$ ]] && (( current > before )); then break; fi
             if (( SECONDS >= task_deadline )); then
                 echo "ERROR: spine$s did not publish fresh forwarding statistics" >&2
+                return 1
+            fi
+            sleep 0.01
+        done
+    done
+    for ((n = 0; n < nic_cnt; n++)); do
+        before="$(read_stat_val "$WORK_TMP/nic${n}.stats" stat_seq)"
+        [[ "$before" =~ ^[0-9]+$ ]] || return 1
+        kill -USR1 "${NIC_PIDS[n]}" || return 1
+        task_deadline=$((SECONDS + 5))
+        while :; do
+            check_spine_health || return 1
+            current="$(read_stat_val "$WORK_TMP/nic${n}.stats" stat_seq)"
+            if [[ "$current" =~ ^[0-9]+$ ]] && (( current > before )); then break; fi
+            if (( SECONDS >= task_deadline )); then
+                echo "ERROR: host shaper nic$n did not publish fresh forwarding statistics" >&2
                 return 1
             fi
             sleep 0.01
@@ -452,11 +498,11 @@ start_elephant() {
     for ((s = 0; s < NUM_SPINES; s++)); do
         b_before+=("$(read_stat_val "$WORK_TMP/spine${s}.stats" tot_tx_pkts)")
     done
-    taskset -c "$ele_cpu" ip netns exec vxf_h2 "$ROOT_DIR/build/clos_switch" elephant-rx 10.10.2.2 52001 &
+    taskset -c "$ele_cpu" ip netns exec vxf_ele1 "$ROOT_DIR/build/clos_switch" elephant-rx 10.10.11.2 52001 &
     local rx_pid="$!"
     BG_PIDS+=("$rx_pid")
     sleep 0.05
-    taskset -c "$ele_tx_cpu" ip netns exec vxf_h0 "$ROOT_DIR/build/clos_switch" elephant-tx 10.10.0.2 50021 10.10.2.2 52001 "$ELEPHANT_MBPS" 4096 &
+    taskset -c "$ele_tx_cpu" ip netns exec vxf_ele0 "$ROOT_DIR/build/clos_switch" elephant-tx 10.10.10.2 50021 10.10.11.2 52001 "$ELEPHANT_MBPS" 4096 &
     local tx_pid="$!"
     BG_PIDS+=("$tx_pid")
     ELEPHANT_PIDS=("$rx_pid" "$tx_pid")
@@ -472,7 +518,7 @@ start_elephant() {
     done
 }
 
-TOTAL_NS=$(( 6 + NUM_SPINES + NIC_COUNT ))
+TOTAL_NS=$(( ${#ALL_NS[@]} + NIC_COUNT ))
 SPRAY_PORTS=$(( USE_RXE == 1 ? 16 : 32 ))
 PROFILE_TAG="$( [[ "$BENCH_MODE" -eq 1 ]] && echo "BENCHMARK (iters=${ITERS}, trials=${TRIALS}, clean-control=${CLEAN_CONTROL})" || echo "SMOKE/VALIDATION (iters=${ITERS}, trials=${TRIALS}; pass --bench for N=100 + 3 trials + clean control)" )"
 GPU_LAYOUT_DESC="$( [[ "$NUM_GPUS" -ge 4 ]] && echo "1 dedicated GPU/rank across ${NUM_GPUS} GPUs" || echo "4 ranks across $(( NUM_GPUS > 0 ? NUM_GPUS : 1 )) GPU(s)" )"
@@ -495,12 +541,15 @@ run_clos_case() {
     local port_base="$5"
 
     flush_spine_stats
-    local b0=() e0=() d0=() roce0=0
+    local b0=() e0=() d0=() roce0=0 nic_d0=0 n
     for ((s = 0; s < NUM_SPINES; s++)); do
         b0+=("$(read_stat_val "$WORK_TMP/spine${s}.stats" tot_app_tx_bytes)")
         e0+=("$(read_stat_val "$WORK_TMP/spine${s}.stats" tot_app_ecn_marks)")
         d0+=("$(read_stat_val "$WORK_TMP/spine${s}.stats" tot_app_tail_drops)")
         roce0=$(( roce0 + $(read_stat_val "$WORK_TMP/spine${s}.stats" tot_app_roce_pkts) ))
+    done
+    for ((n = 0; n < NIC_COUNT; n++)); do
+        nic_d0=$(( nic_d0 + $(read_stat_val "$WORK_TMP/nic${n}.stats" tot_tail_drops) ))
     done
 
     local rcv_err0=0
@@ -633,6 +682,11 @@ run_clos_case() {
         rcv_err1=$(( rcv_err1 + ${re:-0} ))
     done
     local rcv_drops=$(( rcv_err1 - rcv_err0 ))
+    local nic_d1=0
+    for ((n = 0; n < NIC_COUNT; n++)); do
+        nic_d1=$(( nic_d1 + $(read_stat_val "$WORK_TMP/nic${n}.stats" tot_tail_drops) ))
+    done
+    local nic_drops=$(( nic_d1 - nic_d0 ))
 
     echo ""
     if [[ "$rc" -ne 0 ]]; then
@@ -648,9 +702,9 @@ run_clos_case() {
     if [[ "$ELEPHANT_ACTIVE" -eq 1 ]]; then
         local hit_tag="NO"
         (( hot_bytes >= 131072 )) && hit_tag="YES"
-        echo "  [Clos Telemetry] spine${HOT_SPINE}(hot, hit=${hit_tag}): ${hot_mb} MiB, ECN=${hot_e}, TailDrops=${hot_d} | $((NUM_SPINES-1)) clean spines: ${clean_mb} MiB (${per_spine_str# }), ECN=${clean_e}, TailDrops=${clean_d} | HostRcvDrops=${rcv_drops}${roce_tag}"
+        echo "  [Clos Telemetry] spine${HOT_SPINE}(hot, hit=${hit_tag}): ${hot_mb} MiB, ECN=${hot_e}, TailDrops=${hot_d} | $((NUM_SPINES-1)) clean spines: ${clean_mb} MiB (${per_spine_str# }), ECN=${clean_e}, TailDrops=${clean_d} | HostShaperDrops=${nic_drops} | HostRcvDrops=${rcv_drops}${roce_tag}"
     else
-        echo "  [Clos Telemetry] ${NUM_SPINES} clean spines (0 elephant): ${clean_mb} MiB (${per_spine_str# }), ECN=${clean_e}, TailDrops=${clean_d} | HostRcvDrops=${rcv_drops}${roce_tag}"
+        echo "  [Clos Telemetry] ${NUM_SPINES} clean spines (0 elephant): ${clean_mb} MiB (${per_spine_str# }), ECN=${clean_e}, TailDrops=${clean_d} | HostShaperDrops=${nic_drops} | HostRcvDrops=${rcv_drops}${roce_tag}"
     fi
 }
 
@@ -680,7 +734,7 @@ fi
 if [[ "$ELEPHANT_MBPS" -gt 0 ]]; then
     start_elephant
     echo ""
-    echo ">>> Elephant Cross-Traffic Active: ${ELEPHANT_MBPS} Mbps (h0:50021 -> h2:52001) hashed onto spine${HOT_SPINE} ($((NUM_SPINES - 1))/${NUM_SPINES} spines clean)"
+    echo ">>> Elephant Cross-Traffic Active: ${ELEPHANT_MBPS} Mbps (ele0:50021 -> ele1:52001) hashed onto spine${HOT_SPINE} ($((NUM_SPINES - 1))/${NUM_SPINES} spines clean)"
 fi
 
 for ((t = 1; t <= TRIALS; t++)); do

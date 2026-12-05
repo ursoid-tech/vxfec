@@ -44,7 +44,7 @@ Run the namespace-based two-leaf/eight-spine ECMP testbed (intra-pod `200 us` 1-
 sudo ./scripts/rocev2_clos/run_rocev2_clos.sh --rxe --bench
 ```
 
-The launcher requires `ethtool` and disables and verifies segmentation/coalescing offloads on every virtual-link endpoint so congestion and shaping counters describe individual Ethernet frames. Unexpected aggregates, truncation, socket drops or fatal forwarding errors invalidate the run. Intentional MMU tail drops remain valid benchmark events.
+The launcher requires `ethtool` and disables and verifies segmentation/coalescing offloads on every virtual-link endpoint so congestion and shaping counters describe individual Ethernet frames. Cross-rack elephant traffic attaches to dedicated leaf ports (`vxf_ele0` / `vxf_ele1`) so it collides on one spine without consuming the ranks' shaped host links, and `[Clos Telemetry]` reports `HostShaperDrops` alongside `HostRcvDrops`. Unexpected aggregates, truncation, socket drops or fatal forwarding errors invalidate the run. Intentional MMU tail drops remain valid benchmark events.
 
 Run the forwarding regressions without GPUs:
 
