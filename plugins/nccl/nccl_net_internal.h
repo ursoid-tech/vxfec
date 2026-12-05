@@ -560,6 +560,7 @@ typedef struct vxfec_tx_req_impl {
     bool need_recovery_tail;
     uint16_t tx_qp_pkts[VXFEC_MAX_PORTS];
     uint16_t win_qp_lost[VXFEC_MAX_PORTS];
+    uint16_t win_qp_probed[VXFEC_MAX_PORTS];
 } vxfec_tx_slot_t;
 
 typedef struct {
@@ -619,6 +620,8 @@ struct vxfec_send_comm {
     bool data_connected;
     swrr_ring_t swrr_ring;
     uint32_t loss_evicted_mask;
+    uint32_t tail_port_cursor;
+    uint32_t abort_port_cursor;
     bool has_nonuniform_weights;
     uint32_t cookie;
     vxfec_hello_payload_t hello;

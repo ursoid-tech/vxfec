@@ -166,10 +166,10 @@ static inline uint32_t swrr_next(int32_t *cur, const int32_t *weights, uint32_t 
 }
 
 /*
- * Precomputed O(1) Smooth WRR schedule ring (Bresenham limit-cycle + water-filling
- * Chiu-Jain AIMD weight conservation + per-connection Fisher-Yates port permutation):
- *   - materializes one M-packet Smooth WRR period (M = 2^k in [32, 512]) on weight updates
- *   - O(1) data-plane selection: ring[cursor++ & mask] (no per-packet port scan)
+ * precomputed O(1) smooth WRR schedule ring (bresenham limit-cycle + water-filling
+ * chiu-jain AIMD weight conservation + per-connection fisher-yates port permutation):
+ *   - materializes one M-packet smooth WRR period (M = 16 * n <= 512) lazily across updates
+ *   - O(1) steady-state selection: ring[cursor] with branchless wrap (no per-packet port scan)
  *   - conserves total cycle budget M * 256 in Q8 fixed-point across healthy ports
  */
 #define SWRR_RING_MAX_PORTS 32u
@@ -179,12 +179,16 @@ static inline uint32_t swrr_next(int32_t *cur, const int32_t *weights, uint32_t 
 typedef struct {
     uint32_t n;
     uint32_t m;
-    uint32_t mask;
     uint32_t cursor;
+    uint32_t build_rem;
+    uint16_t origin_cursor;
     bool nonuniform;
     uint8_t perm[SWRR_RING_MAX_PORTS];
     uint32_t q_w[SWRR_RING_MAX_PORTS];
     uint16_t w[SWRR_RING_MAX_PORTS];
+    int16_t pw[SWRR_RING_MAX_PORTS];
+    int16_t cur[SWRR_RING_MAX_PORTS];
+    int16_t origin_cur[SWRR_RING_MAX_PORTS];
     uint8_t ring[SWRR_RING_MAX_LEN];
 } swrr_ring_t;
 
@@ -252,46 +256,93 @@ static inline uint32_t swrr_step32(int16_t cur[32], const int16_t pw[32], int16_
     return best;
 }
 
-static inline void swrr_ring_build_from_w(swrr_ring_t *r)
+static inline uint32_t swrr_ring_step_once(swrr_ring_t *r)
+{
+    const int16_t tot = (int16_t)r->m;
+    if (r->n <= 4u)
+        return swrr_step4(r->cur, r->pw, tot);
+    if (r->n <= 8u)
+        return swrr_step8(r->cur, r->pw, tot);
+    if (r->n <= 16u)
+        return swrr_step16(r->cur, r->pw, tot);
+    return swrr_step32(r->cur, r->pw, tot);
+}
+
+/* advance saved limit-cycle credit vector to current cursor before applying new weights */
+static inline void swrr_ring_sync_cur_to_cursor(swrr_ring_t *r)
+{
+    if (r->build_rem > 0u || r->n <= 1u)
+        return;
+    const uint32_t n = r->n;
+    const uint32_t m = r->m;
+    const uint32_t cur_pos = (r->cursor < m) ? r->cursor : 0u;
+    const uint32_t orig_pos = (r->origin_cursor < m) ? r->origin_cursor : 0u;
+    const uint32_t delta = (cur_pos >= orig_pos) ? (cur_pos - orig_pos) : (cur_pos + m - orig_pos);
+    uint16_t hits[SWRR_RING_MAX_PORTS] = {0};
+    uint32_t idx = orig_pos;
+    for (uint32_t s = 0u; s < delta; s++) {
+        hits[r->ring[idx]]++;
+        idx = (idx + 1u < m) ? (idx + 1u) : 0u;
+    }
+    for (uint32_t k = 0u; k < n; k++) {
+        int32_t c = (int32_t)r->origin_cur[k] + (int32_t)delta * (int32_t)r->pw[k] - (int32_t)m * (int32_t)hits[r->perm[k]];
+        r->cur[k] = (int16_t)c;
+    }
+    for (uint32_t k = n; k < SWRR_RING_MAX_PORTS; k++)
+        r->cur[k] = -16384;
+}
+
+static inline void swrr_ring_apply_w(swrr_ring_t *r, bool eager_reset)
 {
     const uint32_t n = r->n;
     const uint32_t m = r->m;
     if (n <= 1u) {
+        r->pw[0] = 1;
+        r->cur[0] = 0;
+        r->origin_cur[0] = 0;
+        r->origin_cursor = 0u;
+        r->build_rem = 0u;
         r->ring[0] = 0u;
         return;
     }
 
-    if (!r->nonuniform && (m % n) == 0u) {
-        for (uint32_t t = 0u; t < m; t++)
-            r->ring[t] = r->perm[t % n];
+    if (eager_reset) {
+        for (uint32_t k = 0u; k < SWRR_RING_MAX_PORTS; k++) {
+            if (k < n) {
+                r->pw[k] = (int16_t)r->w[r->perm[k]];
+                r->cur[k] = 0;
+                r->origin_cur[k] = 0;
+            } else {
+                r->pw[k] = 0;
+                r->cur[k] = -16384;
+                r->origin_cur[k] = -16384;
+            }
+        }
+        if (!r->nonuniform && (m % n) == 0u) {
+            for (uint32_t t = 0u; t < m; t++)
+                r->ring[t] = r->perm[t % n];
+        } else {
+            for (uint32_t t = 0u; t < m; t++)
+                r->ring[t] = r->perm[swrr_ring_step_once(r)];
+        }
+        r->origin_cursor = 0u;
+        r->build_rem = 0u;
         return;
     }
 
-    int16_t cur[32];
-    int16_t pw[32];
-    for (uint32_t k = 0u; k < 32u; k++) {
+    swrr_ring_sync_cur_to_cursor(r);
+    for (uint32_t k = 0u; k < SWRR_RING_MAX_PORTS; k++) {
         if (k < n) {
-            pw[k] = (int16_t)r->w[r->perm[k]];
-            cur[k] = 0;
+            r->pw[k] = (int16_t)r->w[r->perm[k]];
+            r->origin_cur[k] = r->cur[k];
         } else {
-            pw[k] = 0;
-            cur[k] = -16384;
+            r->pw[k] = 0;
+            r->cur[k] = -16384;
+            r->origin_cur[k] = -16384;
         }
     }
-    const int16_t tot = (int16_t)m;
-    if (n <= 4u) {
-        for (uint32_t t = 0u; t < m; t++)
-            r->ring[t] = r->perm[swrr_step4(cur, pw, tot)];
-    } else if (n <= 8u) {
-        for (uint32_t t = 0u; t < m; t++)
-            r->ring[t] = r->perm[swrr_step8(cur, pw, tot)];
-    } else if (n <= 16u) {
-        for (uint32_t t = 0u; t < m; t++)
-            r->ring[t] = r->perm[swrr_step16(cur, pw, tot)];
-    } else {
-        for (uint32_t t = 0u; t < m; t++)
-            r->ring[t] = r->perm[swrr_step32(cur, pw, tot)];
-    }
+    r->origin_cursor = (uint16_t)((r->cursor < m) ? r->cursor : 0u);
+    r->build_rem = m;
 }
 
 static inline void swrr_ring_quantize_weights(swrr_ring_t *r, const uint16_t *src_w)
@@ -361,7 +412,7 @@ static inline void swrr_ring_quantize_weights(swrr_ring_t *r, const uint16_t *sr
         r->q_w[p] = (uint32_t)r->w[p] * SWRR_RING_Q_UNIT;
     }
     r->nonuniform = nonunif;
-    swrr_ring_build_from_w(r);
+    swrr_ring_apply_w(r, true);
 }
 
 static inline void swrr_ring_sync_from_q(swrr_ring_t *r, bool force_build)
@@ -435,15 +486,13 @@ static inline void swrr_ring_sync_from_q(swrr_ring_t *r, bool force_build)
             w_changed = true;
         }
     }
-    if (r->nonuniform != nonunif) {
-        r->nonuniform = nonunif;
-        w_changed = true;
-    }
+    r->nonuniform = nonunif;
     if (w_changed)
-        swrr_ring_build_from_w(r);
+        swrr_ring_apply_w(r, force_build);
 }
 
-static inline void swrr_ring_renorm_q(swrr_ring_t *r, uint32_t fixed_mask, uint32_t hard_hot_mask)
+static inline void swrr_ring_renorm_q(swrr_ring_t *r, uint32_t prefer_skip_mask, uint32_t hard_hot_mask, uint32_t pinned_mask,
+                                      uint32_t unprobed_pinned_mask)
 {
     const uint32_t n = r->n;
     const uint32_t tot = r->m * SWRR_RING_Q_UNIT;
@@ -465,11 +514,14 @@ static inline void swrr_ring_renorm_q(swrr_ring_t *r, uint32_t fixed_mask, uint3
         cur_sum += r->q_w[i];
     }
 
-    /* Water-filling Additive Increase across healthy paths (spilling to ~hard_hot_mask only
-     * if healthy paths reach cap_q, preventing single-port pileup when many paths are pinned). */
-    for (int pass = 0; pass < 5 && cur_sum < tot; pass++) {
-        uint32_t mask = (pass < 2) ? fixed_mask : ((pass < 4) ? hard_hot_mask : 0u);
-        uint32_t pass_cap = (pass < 4) ? cap_q : tot;
+    /* water-fill healthy paths up to cap_q, then ~hard_hot_mask up to cap_q, then uncapped
+     * ~pinned_mask and ~unprobed_pinned_mask so unprobed loss-evicted paths stay at floor */
+    const uint32_t pass_masks[7] = {
+        prefer_skip_mask, prefer_skip_mask, hard_hot_mask, hard_hot_mask, pinned_mask, unprobed_pinned_mask, 0u};
+    const uint32_t pass_caps[7] = {cap_q, cap_q, cap_q, cap_q, tot, tot, tot};
+    for (int pass = 0; pass < 7 && cur_sum < tot; pass++) {
+        uint32_t mask = pass_masks[pass];
+        uint32_t pass_cap = pass_caps[pass];
         uint32_t cnt = 0u;
         for (uint32_t i = 0u; i < n; i++) {
             if (((mask >> i) & 1u) == 0u && r->q_w[i] < pass_cap)
@@ -495,13 +547,13 @@ static inline void swrr_ring_renorm_q(swrr_ring_t *r, uint32_t fixed_mask, uint3
         }
     }
 
-    /* Proportional shave from above-uniform surplus during clean ACK recovery */
+    /* proportional shave from above-uniform surplus during clean ACK recovery */
     for (int pass = 0; pass < 2 && cur_sum > tot; pass++) {
         uint64_t free_surplus = 0ULL;
         for (uint32_t k = 0u; k < n; k++) {
             uint32_t i = r->perm[k];
             uint32_t floor_q = (pass == 0) ? target_q[i] : SWRR_RING_Q_UNIT;
-            if (((pass == 0 && ((fixed_mask >> i) & 1u) != 0u)) || r->q_w[i] <= floor_q)
+            if (((pass == 0 && ((prefer_skip_mask >> i) & 1u) != 0u)) || r->q_w[i] <= floor_q)
                 continue;
             free_surplus += (r->q_w[i] - floor_q);
         }
@@ -512,7 +564,7 @@ static inline void swrr_ring_renorm_q(swrr_ring_t *r, uint32_t fixed_mask, uint3
             for (uint32_t k = 0u; k < n; k++) {
                 uint32_t i = r->perm[k];
                 uint32_t floor_q = (pass == 0) ? target_q[i] : SWRR_RING_Q_UNIT;
-                if (((pass == 0 && ((fixed_mask >> i) & 1u) != 0u)) || r->q_w[i] <= floor_q)
+                if (((pass == 0 && ((prefer_skip_mask >> i) & 1u) != 0u)) || r->q_w[i] <= floor_q)
                     continue;
                 cur_sum -= (r->q_w[i] - floor_q);
                 r->q_w[i] = floor_q;
@@ -521,7 +573,7 @@ static inline void swrr_ring_renorm_q(swrr_ring_t *r, uint32_t fixed_mask, uint3
             for (uint32_t k = 0u; k < n && cur_sum > tot; k++) {
                 uint32_t i = r->perm[k];
                 uint32_t floor_q = (pass == 0) ? target_q[i] : SWRR_RING_Q_UNIT;
-                if (((pass == 0 && ((fixed_mask >> i) & 1u) != 0u)) || r->q_w[i] <= floor_q)
+                if (((pass == 0 && ((prefer_skip_mask >> i) & 1u) != 0u)) || r->q_w[i] <= floor_q)
                     continue;
                 uint64_t avail = r->q_w[i] - floor_q;
                 uint64_t cut = (avail * excess + free_surplus - 1ULL) / free_surplus;
@@ -549,23 +601,28 @@ static inline void swrr_ring_init(swrr_ring_t *r, uint32_t n, uint64_t seed)
         r->perm[i] = (uint8_t)i;
         r->q_w[i] = 0u;
         r->w[i] = 0u;
+        r->pw[i] = 0;
+        r->cur[i] = -16384;
+        r->origin_cur[i] = -16384;
     }
     if (n == 1u) {
         r->m = 1u;
-        r->mask = 0u;
         r->cursor = 0u;
+        r->build_rem = 0u;
+        r->origin_cursor = 0u;
         r->nonuniform = false;
         r->q_w[0] = SWRR_RING_Q_UNIT;
         r->w[0] = 1u;
+        r->pw[0] = 1;
+        r->cur[0] = 0;
+        r->origin_cur[0] = 0;
         r->ring[0] = 0u;
         return;
     }
 
-    uint32_t p2 = 2u;
-    while (p2 < n && (16u * p2) < SWRR_RING_MAX_LEN)
-        p2 <<= 1u;
-    r->m = 16u * p2;
-    r->mask = r->m - 1u;
+    r->m = 16u * n;
+    r->build_rem = 0u;
+    r->origin_cursor = 0u;
 
     if (seed == 0ULL) {
         r->cursor = 0u;
@@ -583,7 +640,7 @@ static inline void swrr_ring_init(swrr_ring_t *r, uint32_t n, uint64_t seed)
             r->perm[j] = tmp;
         }
         z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
-        r->cursor = (uint32_t)(z >> 32u) & r->mask;
+        r->cursor = (uint32_t)((z >> 32u) % (uint64_t)r->m);
     }
 
     uint32_t tot_q = r->m * SWRR_RING_Q_UNIT;
@@ -621,9 +678,31 @@ static inline uint32_t swrr_ring_next(swrr_ring_t *r)
 {
     if (!r || r->n <= 1u)
         return 0u;
-    uint32_t idx = r->cursor & r->mask;
-    r->cursor = (r->cursor + 1u) & r->mask;
-    return r->ring[idx];
+    const uint32_t m = r->m;
+    const uint32_t idx = (r->cursor < m) ? r->cursor : 0u;
+    r->cursor = (idx + 1u < m) ? (idx + 1u) : 0u;
+    if (r->build_rem == 0u)
+        return r->ring[idx];
+
+    uint8_t p = r->perm[swrr_ring_step_once(r)];
+    r->ring[idx] = p;
+    r->build_rem--;
+    if (r->build_rem == 0u) {
+        bool closed = true;
+        for (uint32_t k = 0u; k < r->n; k++) {
+            if (r->cur[k] != r->origin_cur[k]) {
+                closed = false;
+                break;
+            }
+        }
+        if (!closed) {
+            for (uint32_t k = 0u; k < r->n; k++)
+                r->origin_cur[k] = r->cur[k];
+            r->origin_cursor = (uint16_t)r->cursor;
+            r->build_rem = m;
+        }
+    }
+    return p;
 }
 
 static inline bool swrr_ring_update(swrr_ring_t *r, uint32_t ecn_hot_mask, uint32_t loss_hot_mask, uint32_t *loss_pinned_mask,
@@ -634,10 +713,6 @@ static inline bool swrr_ring_update(swrr_ring_t *r, uint32_t ecn_hot_mask, uint3
 
     const uint32_t n = r->n;
     const uint32_t valid_bits = (n >= 32u) ? ~0u : ((1u << n) - 1u);
-    const uint32_t prev_pinned = loss_pinned_mask ? (*loss_pinned_mask & valid_bits) : 0u;
-    uint32_t pinned = prev_pinned;
-    uint32_t hot_mask = (ecn_hot_mask | loss_hot_mask) & valid_bits;
-
     uint32_t tot_q = r->m * SWRR_RING_Q_UNIT;
     uint32_t base_q = tot_q / n;
     uint32_t rem_q = tot_q % n;
@@ -645,6 +720,17 @@ static inline bool swrr_ring_update(swrr_ring_t *r, uint32_t ecn_hot_mask, uint3
     for (uint32_t k = 0u; k < n; k++)
         target_q[r->perm[k]] = base_q + ((k < rem_q) ? 1u : 0u);
     const uint32_t step_q = (base_q >= 16u) ? (base_q / 16u) : 1u;
+
+    uint32_t prev_pinned = 0u;
+    if (loss_pinned_mask) {
+        uint32_t raw_pin = *loss_pinned_mask & valid_bits;
+        for (uint32_t i = 0u; i < n; i++) {
+            if (((raw_pin >> i) & 1u) != 0u && r->q_w[i] < target_q[i])
+                prev_pinned |= (1u << i);
+        }
+    }
+    uint32_t pinned = prev_pinned;
+    uint32_t hot_mask = (ecn_hot_mask | loss_hot_mask) & valid_bits;
 
     if (hot_mask != 0u) {
         pinned |= (loss_hot_mask & valid_bits);
@@ -672,19 +758,30 @@ static inline bool swrr_ring_update(swrr_ring_t *r, uint32_t ecn_hot_mask, uint3
                 }
             }
         }
-        if (loss_pinned_mask)
-            *loss_pinned_mask = pinned;
         if (changed) {
-            swrr_ring_renorm_q(r, hot_mask | (pinned & ~clean_probed), hot_mask);
+            uint32_t unprobed_pinned = pinned & ~clean_probed;
+            swrr_ring_renorm_q(r, hot_mask | pinned, hot_mask | unprobed_pinned, pinned, unprobed_pinned);
             swrr_ring_sync_from_q(r, false);
         }
+        for (uint32_t i = 0u; i < n; i++) {
+            if (r->q_w[i] >= target_q[i])
+                pinned &= ~(1u << i);
+        }
+        if (loss_pinned_mask)
+            *loss_pinned_mask = pinned;
         return r->nonuniform;
     }
 
-    if (!r->nonuniform)
+    if (!r->nonuniform) {
+        if (loss_pinned_mask)
+            *loss_pinned_mask = 0u;
         return false;
-    if (!is_clean_ack && (probed_mask & pinned) == 0u)
+    }
+    if (!is_clean_ack && (probed_mask & pinned) == 0u) {
+        if (loss_pinned_mask)
+            *loss_pinned_mask = pinned;
         return r->nonuniform;
+    }
 
     uint32_t locked_mask = 0u;
     bool changed = false;
@@ -702,17 +799,22 @@ static inline bool swrr_ring_update(swrr_ring_t *r, uint32_t ecn_hot_mask, uint3
             changed = true;
         }
     }
-    if (loss_pinned_mask)
-        *loss_pinned_mask = pinned;
     if (changed) {
         uint32_t below_mask = locked_mask;
         for (uint32_t i = 0u; i < n; i++) {
             if (r->q_w[i] <= target_q[i])
                 below_mask |= (1u << i);
         }
-        swrr_ring_renorm_q(r, below_mask, locked_mask);
+        uint32_t unprobed_pinned = pinned & locked_mask;
+        swrr_ring_renorm_q(r, below_mask, pinned | locked_mask, pinned, unprobed_pinned);
         swrr_ring_sync_from_q(r, false);
     }
+    for (uint32_t i = 0u; i < n; i++) {
+        if (r->q_w[i] >= target_q[i])
+            pinned &= ~(1u << i);
+    }
+    if (loss_pinned_mask)
+        *loss_pinned_mask = pinned;
     return r->nonuniform;
 }
 
