@@ -24,30 +24,81 @@ cd "$ROOT_DIR"
 
 USE_RXE=0
 INNER_RUN=0
+BENCH_MODE=0
+SMOKE_MODE=0
+WAN_MODE=0
+ITERS_SET=0
+TRIALS_SET=0
+CLEAN_SET=0
+MMU_SET=0
+ECN_MIN_SET=0
+ECN_MAX_SET=0
+ECN_PMAX_SET=0
+DELAY_SET=0
+SGEMM_MODE="auto" # auto | on | off
 NUM_SPINES=8
 ITERS=20
+TRIALS=1
+CLEAN_CONTROL=0
 HOST_NIC_MBPS=1200
 SPINE_MBPS=1000
 ELEPHANT_MBPS=1040
 MMU_KB=160
-ECN_KB=96
-ONE_WAY_US=1500
+ECN_KB=32
+ECN_MAX_KB=96
+ECN_PMAX_PCT=10
+ONE_WAY_US=200
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --rxe) USE_RXE=1; shift ;;
+        --smoke) SMOKE_MODE=1; shift ;;
+        --bench) BENCH_MODE=1; shift ;;
+        --pod) WAN_MODE=0; shift ;;
+        --wan) WAN_MODE=1; shift ;;
         --spines) NUM_SPINES="$2"; shift 2 ;;
-        --iters) ITERS="$2"; shift 2 ;;
+        --iters) ITERS="$2"; ITERS_SET=1; shift 2 ;;
+        --trials) TRIALS="$2"; TRIALS_SET=1; shift 2 ;;
+        --clean-control) CLEAN_CONTROL=1; CLEAN_SET=1; shift ;;
+        --no-clean-control) CLEAN_CONTROL=0; CLEAN_SET=1; shift ;;
+        --with-sgemm) SGEMM_MODE="on"; shift ;;
+        --no-sgemm) SGEMM_MODE="off"; shift ;;
         --host-mbps) HOST_NIC_MBPS="$2"; shift 2 ;;
         --spine-mbps) SPINE_MBPS="$2"; shift 2 ;;
         --elephant-mbps) ELEPHANT_MBPS="$2"; shift 2 ;;
-        --mmu-kb) MMU_KB="$2"; shift 2 ;;
-        --ecn-kb) ECN_KB="$2"; shift 2 ;;
-        --one-way-us) ONE_WAY_US="$2"; shift 2 ;;
+        --mmu-kb) MMU_KB="$2"; MMU_SET=1; shift 2 ;;
+        --ecn-kb) ECN_KB="$2"; ECN_MIN_SET=1; shift 2 ;;
+        --ecn-max-kb) ECN_MAX_KB="$2"; ECN_MAX_SET=1; shift 2 ;;
+        --ecn-pmax-pct) ECN_PMAX_PCT="$2"; ECN_PMAX_SET=1; shift 2 ;;
+        --one-way-us) ONE_WAY_US="$2"; DELAY_SET=1; shift 2 ;;
         --_inner) INNER_RUN=1; shift ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
 done
+
+if [[ "$WAN_MODE" -eq 1 ]]; then
+    [[ "$DELAY_SET" -eq 0 ]] && ONE_WAY_US=1500
+    [[ "$ECN_MIN_SET" -eq 0 ]] && ECN_KB=96
+    [[ "$ECN_MAX_SET" -eq 0 ]] && ECN_MAX_KB=288
+    [[ "$ECN_PMAX_SET" -eq 0 ]] && ECN_PMAX_PCT=10
+    [[ "$MMU_SET" -eq 0 ]] && MMU_KB=512
+elif [[ "$ECN_MIN_SET" -eq 1 && "$ECN_MAX_SET" -eq 0 && "$ECN_KB" -gt "$ECN_MAX_KB" ]]; then
+    ECN_MAX_KB="$ECN_KB"
+fi
+
+if [[ "$BENCH_MODE" -eq 1 && "$SMOKE_MODE" -eq 1 ]]; then
+    echo "ERROR: choose either --smoke or --bench" >&2
+    exit 1
+fi
+if [[ "$BENCH_MODE" -eq 1 ]]; then
+    [[ "$ITERS_SET" -eq 0 ]] && ITERS=100
+    [[ "$TRIALS_SET" -eq 0 ]] && TRIALS=3
+    [[ "$CLEAN_SET" -eq 0 ]] && CLEAN_CONTROL=1
+fi
+if [[ "$TRIALS" -lt 1 ]]; then
+    echo "ERROR: --trials must be >= 1 (got $TRIALS)" >&2
+    exit 1
+fi
 
 if [[ "$NUM_SPINES" -lt 2 || "$NUM_SPINES" -gt 8 ]]; then
     echo "ERROR: --spines must be between 2 and 8 (got $NUM_SPINES)" >&2
@@ -74,21 +125,27 @@ fi
 
 # Step 2: Re-exec inside unshare -Urnm when running unprivileged so `ip netns` works without sudo
 if [[ "$(id -u)" -ne 0 ]]; then
-    exec unshare -Urnm bash "$0" --_inner \
-        --spines "$NUM_SPINES" \
-        --iters "$ITERS" \
-        --host-mbps "$HOST_NIC_MBPS" \
-        --spine-mbps "$SPINE_MBPS" \
-        --elephant-mbps "$ELEPHANT_MBPS" \
-        --mmu-kb "$MMU_KB" \
-        --ecn-kb "$ECN_KB" \
-        --one-way-us "$ONE_WAY_US"
+    inner_flags=(--_inner --spines "$NUM_SPINES" --iters "$ITERS" --trials "$TRIALS"
+                 --host-mbps "$HOST_NIC_MBPS" --spine-mbps "$SPINE_MBPS" --elephant-mbps "$ELEPHANT_MBPS"
+                 --mmu-kb "$MMU_KB" --ecn-kb "$ECN_KB" --ecn-max-kb "$ECN_MAX_KB" --ecn-pmax-pct "$ECN_PMAX_PCT"
+                 --one-way-us "$ONE_WAY_US")
+    [[ "$WAN_MODE" -eq 1 ]] && inner_flags+=(--wan)
+    [[ "$BENCH_MODE" -eq 1 ]] && inner_flags+=(--bench)
+    [[ "$SMOKE_MODE" -eq 1 ]] && inner_flags+=(--smoke)
+    [[ "$CLEAN_CONTROL" -eq 1 ]] && inner_flags+=(--clean-control) || inner_flags+=(--no-clean-control)
+    [[ "$SGEMM_MODE" == "on" ]] && inner_flags+=(--with-sgemm)
+    [[ "$SGEMM_MODE" == "off" ]] && inner_flags+=(--no-sgemm)
+    exec unshare -Urnm bash "$0" "${inner_flags[@]}"
 fi
 
 WORK_TMP="$(mktemp -d /tmp/vxfec_clos.XXXXXX)"
 ORIG_RDMA_MODE=""
 BG_PIDS=()
 SPINE_PIDS=()
+NIC_PIDS=()
+NIC_COUNT=0
+ELEPHANT_PIDS=()
+HOST_SHAPER_KIND="unshaped"
 ALL_NS=(vxf_h0 vxf_h1 vxf_h2 vxf_h3 vxf_leaf0 vxf_leaf1)
 created_namespaces=()
 for ((s = 0; s < NUM_SPINES; s++)); do
@@ -121,6 +178,7 @@ mkdir -p /run/netns
 enable_rxe() {
     local original_mode
     modprobe rdma_rxe
+    modprobe sch_tbf 2>/dev/null || true
     original_mode="$(rdma system show | awk '{for (i=1; i<NF; i++) if ($i == "netns") {print $(i+1); exit}}')"
     case "$original_mode" in
         exclusive) return ;;
@@ -193,6 +251,7 @@ disable_link_offloads() {
 }
 
 # Wire Hosts <-> Leaves (MTU 9000 Jumbo frames so rdma_rxe activates IBV_MTU_4096)
+# Shapes both host egress and leaf->host delivery at HOST_NIC_MBPS across every transport.
 wire_host() {
     local h_idx="$1" leaf_ns="$2" subnet="$3"
     local h_ns="vxf_h${h_idx}"
@@ -202,6 +261,41 @@ wire_host() {
     ip -n "$leaf_ns" link set "$l_if" mtu 9000 up
     disable_link_offloads "$h_ns" eth0
     disable_link_offloads "$leaf_ns" "$l_if"
+
+    if [[ "$HOST_NIC_MBPS" -gt 0 ]]; then
+        if command -v tc >/dev/null 2>&1 &&
+           ip netns exec "$h_ns" tc qdisc replace dev eth0 root tbf rate "${HOST_NIC_MBPS}mbit" burst 32kb limit 4mb 2>/dev/null &&
+           ip netns exec "$leaf_ns" tc qdisc replace dev "$l_if" root tbf rate "${HOST_NIC_MBPS}mbit" burst 32kb limit 4mb 2>/dev/null; then
+            HOST_SHAPER_KIND="kernel sch_tbf @ ${HOST_NIC_MBPS} Mbps"
+        elif [[ "$USE_RXE" -eq 1 ]]; then
+            echo "ERROR: failed to install kernel sch_tbf host shaper (${HOST_NIC_MBPS} Mbps) on $h_ns/eth0" >&2
+            exit 1
+        else
+            ip -n "$h_ns" link del eth0
+            local nic_ns="vxf_nic${h_idx}"
+            ip netns add "$nic_ns"
+            created_namespaces+=("$nic_ns")
+            ip -n "$nic_ns" link set lo up
+            ip link add eth0 netns "$h_ns" type veth peer name "n${h_idx}_h" netns "$nic_ns"
+            ip link add "n${h_idx}_l" netns "$nic_ns" type veth peer name "$l_if" netns "$leaf_ns"
+            ip -n "$h_ns" link set eth0 mtu 9000 up
+            ip -n "$nic_ns" link set "n${h_idx}_h" mtu 9000 up
+            ip -n "$nic_ns" link set "n${h_idx}_l" mtu 9000 up
+            ip -n "$leaf_ns" link set "$l_if" mtu 9000 up
+            disable_link_offloads "$h_ns" eth0
+            disable_link_offloads "$nic_ns" "n${h_idx}_h"
+            disable_link_offloads "$nic_ns" "n${h_idx}_l"
+            disable_link_offloads "$leaf_ns" "$l_if"
+            ip netns exec "$nic_ns" "$ROOT_DIR/build/clos_switch" switch "n${h_idx}_h" "n${h_idx}_l" \
+                "$HOST_NIC_MBPS" 4096 0 0 "$WORK_TMP/nic${NIC_COUNT}.stats" &
+            local nic_pid="$!"
+            BG_PIDS+=("$nic_pid")
+            NIC_PIDS+=("$nic_pid")
+            NIC_COUNT=$(( NIC_COUNT + 1 ))
+            HOST_SHAPER_KIND="L2 wire shaper @ ${HOST_NIC_MBPS} Mbps"
+        fi
+    fi
+
     ip -n "$h_ns" addr add "10.10.${subnet}.2/24" dev eth0
     ip -n "$leaf_ns" addr add "10.10.${subnet}.1/24" dev "$l_if"
     ip -n "$h_ns" route add default via "10.10.${subnet}.1" dev eth0
@@ -256,14 +350,14 @@ for ((s = 0; s < NUM_SPINES; s++)); do
     if [[ "$TOTAL_CPUS" -ge 20 ]]; then
         sp_cpu=$(( 12 + (s % 8) ))
         taskset -c "$sp_cpu" ip netns exec "vxf_spine${s}" "$ROOT_DIR/build/clos_switch" switch "s${s}_l0" "s${s}_l1" \
-            "$SPINE_MBPS" "$MMU_KB" "$ECN_KB" "$ONE_WAY_US" "$WORK_TMP/spine${s}.stats" &
+            "$SPINE_MBPS" "$MMU_KB" "$ECN_KB" "$ONE_WAY_US" "$WORK_TMP/spine${s}.stats" "$ECN_MAX_KB" "$ECN_PMAX_PCT" &
     elif [[ "$TOTAL_CPUS" -ge 16 ]]; then
         sp_cpu=$(( 8 + (s % (TOTAL_CPUS - 8)) ))
         taskset -c "$sp_cpu" ip netns exec "vxf_spine${s}" "$ROOT_DIR/build/clos_switch" switch "s${s}_l0" "s${s}_l1" \
-            "$SPINE_MBPS" "$MMU_KB" "$ECN_KB" "$ONE_WAY_US" "$WORK_TMP/spine${s}.stats" &
+            "$SPINE_MBPS" "$MMU_KB" "$ECN_KB" "$ONE_WAY_US" "$WORK_TMP/spine${s}.stats" "$ECN_MAX_KB" "$ECN_PMAX_PCT" &
     else
         ip netns exec "vxf_spine${s}" "$ROOT_DIR/build/clos_switch" switch "s${s}_l0" "s${s}_l1" \
-            "$SPINE_MBPS" "$MMU_KB" "$ECN_KB" "$ONE_WAY_US" "$WORK_TMP/spine${s}.stats" &
+            "$SPINE_MBPS" "$MMU_KB" "$ECN_KB" "$ONE_WAY_US" "$WORK_TMP/spine${s}.stats" "$ECN_MAX_KB" "$ECN_PMAX_PCT" &
     fi
     sp_pid="$!"
     BG_PIDS+=("$sp_pid")
@@ -301,11 +395,18 @@ read_stat_val() {
 }
 
 check_spine_health() {
-    local s
+    local s n
     for ((s = 0; s < NUM_SPINES; s++)); do
         if ! kill -0 "${SPINE_PIDS[s]}" 2>/dev/null ||
            [[ "$(read_stat_val "$WORK_TMP/spine${s}.stats" valid)" != 1 ]]; then
             echo "ERROR: spine$s exited or reported invalid packet forwarding" >&2
+            return 1
+        fi
+    done
+    for ((n = 0; n < NIC_COUNT; n++)); do
+        if ! kill -0 "${NIC_PIDS[n]}" 2>/dev/null ||
+           [[ "$(read_stat_val "$WORK_TMP/nic${n}.stats" valid)" != 1 ]]; then
+            echo "ERROR: host shaper nic$n exited or reported invalid packet forwarding" >&2
             return 1
         fi
     done
@@ -321,35 +422,74 @@ monitor_case() {
 
 check_spine_health
 
-# Start persistent cross-rack elephant flow (h0:50021 -> h2:52001) and read which symmetric spine it hashed onto
+# Detect available compute GPUs so multi-GPU hosts map 1 GPU per rank and single-GPU hosts avoid 4-way SGEMM time-slicing
+detect_gpu_count() {
+    local nv_devs=() render_devs=() drm_cards=()
+    shopt -s nullglob
+    nv_devs=(/dev/nvidia[0-9]*)
+    render_devs=(/dev/dri/renderD[0-9]*)
+    drm_cards=(/sys/class/drm/card[0-9]*)
+    shopt -u nullglob
+    if [[ "${#nv_devs[@]}" -gt 0 ]]; then
+        echo "${#nv_devs[@]}"
+    elif [[ "${#render_devs[@]}" -gt 0 ]]; then
+        echo "${#render_devs[@]}"
+    else
+        echo "${#drm_cards[@]}"
+    fi
+}
+
+NUM_GPUS="$(detect_gpu_count)"
+USE_NO_SGEMM=0
+if [[ "$SGEMM_MODE" == "off" ]]; then
+    USE_NO_SGEMM=1
+elif [[ "$SGEMM_MODE" == "auto" && "$NUM_GPUS" -lt 4 ]]; then
+    USE_NO_SGEMM=1
+fi
+
 HOT_SPINE=0
-if [[ "$ELEPHANT_MBPS" -gt 0 ]]; then
-    ele_cpu=$(( TOTAL_CPUS >= 20 ? 10 : (TOTAL_CPUS > 1 ? TOTAL_CPUS - 1 : 0) ))
-    ele_tx_cpu=$(( TOTAL_CPUS >= 20 ? 11 : ele_cpu ))
+ELEPHANT_ACTIVE=0
+start_elephant() {
+    [[ "$ELEPHANT_MBPS" -le 0 || "$ELEPHANT_ACTIVE" -eq 1 ]] && return 0
+    local ele_cpu=$(( TOTAL_CPUS >= 20 ? 10 : (TOTAL_CPUS > 1 ? TOTAL_CPUS - 1 : 0) ))
+    local ele_tx_cpu=$(( TOTAL_CPUS >= 20 ? 11 : ele_cpu ))
+    local b_before=() s pk max_delta=0
+    flush_spine_stats
+    for ((s = 0; s < NUM_SPINES; s++)); do
+        b_before+=("$(read_stat_val "$WORK_TMP/spine${s}.stats" tot_tx_pkts)")
+    done
     taskset -c "$ele_cpu" ip netns exec vxf_h2 "$ROOT_DIR/build/clos_switch" elephant-rx 10.10.2.2 52001 &
-    BG_PIDS+=("$!")
+    local rx_pid="$!"
+    BG_PIDS+=("$rx_pid")
     sleep 0.05
     taskset -c "$ele_tx_cpu" ip netns exec vxf_h0 "$ROOT_DIR/build/clos_switch" elephant-tx 10.10.0.2 50021 10.10.2.2 52001 "$ELEPHANT_MBPS" 4096 &
-    BG_PIDS+=("$!")
+    local tx_pid="$!"
+    BG_PIDS+=("$tx_pid")
+    ELEPHANT_PIDS=("$rx_pid" "$tx_pid")
+    ELEPHANT_ACTIVE=1
     sleep 0.20
     flush_spine_stats
-    max_pkts=0
     for ((s = 0; s < NUM_SPINES; s++)); do
-        pk="$(read_stat_val "$WORK_TMP/spine${s}.stats" tot_tx_pkts)"
-        if [[ "$pk" -gt "$max_pkts" ]]; then
-            max_pkts="$pk"
+        pk=$(( $(read_stat_val "$WORK_TMP/spine${s}.stats" tot_tx_pkts) - b_before[s] ))
+        if [[ "$pk" -gt "$max_delta" ]]; then
+            max_delta="$pk"
             HOT_SPINE="$s"
         fi
     done
-fi
+}
 
-TOTAL_NS=$(( 6 + NUM_SPINES ))
+TOTAL_NS=$(( 6 + NUM_SPINES + NIC_COUNT ))
 SPRAY_PORTS=$(( USE_RXE == 1 ? 16 : 32 ))
+PROFILE_TAG="$( [[ "$BENCH_MODE" -eq 1 ]] && echo "BENCHMARK (iters=${ITERS}, trials=${TRIALS}, clean-control=${CLEAN_CONTROL})" || echo "SMOKE/VALIDATION (iters=${ITERS}, trials=${TRIALS}; pass --bench for N=100 + 3 trials + clean control)" )"
+GPU_LAYOUT_DESC="$( [[ "$NUM_GPUS" -ge 4 ]] && echo "1 dedicated GPU/rank across ${NUM_GPUS} GPUs" || echo "4 ranks across $(( NUM_GPUS > 0 ? NUM_GPUS : 1 )) GPU(s)" )"
+WORKLOAD_DESC="$( [[ "$USE_NO_SGEMM" -eq 1 ]] && echo "Collective-only CCT (--no-sgemm; avoids multi-rank single-GPU SGEMM contention)" || echo "Overlapped Collective + SGEMM (--with-sgemm)" )"
 echo "==============================================================================================================================="
 echo "Local ${TOTAL_NS}-Namespace 2-Leaf / ${NUM_SPINES}-Spine L3 Clos Fabric (Production -DVXFEC_ENABLE_SIM=0, Zero Synthetic Drops)"
-echo "  Topology    : [h0,h1] <-> [leaf0 L4-ECMP] <-> [${NUM_SPINES}x spines @ ${SPINE_MBPS} Mbps ($((NUM_SPINES * SPINE_MBPS)) Mbps bisection), MMU=${MMU_KB}KB, ECN=${ECN_KB}KB, 1-way=${ONE_WAY_US}us] <-> [leaf1] <-> [h2,h3]"
+echo "  Profile     : ${PROFILE_TAG}"
+echo "  Topology    : [h0,h1] <-> [leaf0 L4-ECMP] <-> [${NUM_SPINES}x spines @ ${SPINE_MBPS} Mbps ($((NUM_SPINES * SPINE_MBPS)) Mbps bisection), MMU=${MMU_KB}KB, WRED=(${ECN_KB}..${ECN_MAX_KB}KB @ ${ECN_PMAX_PCT}%), 1-way=${ONE_WAY_US}us] <-> [leaf1] <-> [h2,h3]"
+echo "  Host Links  : ${HOST_SHAPER_KIND} (enforced identically on native RC and vxfec) + pacer cap=${HOST_NIC_MBPS} Mbps"
+echo "  GPU / Mode  : ${GPU_LAYOUT_DESC} | ${WORKLOAD_DESC}"
 echo "  CPU Pinning : $( [[ "$TOTAL_CPUS" -ge 20 ]] && echo "Ranks 0..3 -> Shared P-core Pool 0..9 | Elephant -> 10..11 | Spines 0..$((NUM_SPINES-1)) -> Dedicated E-cores 12..$((11 + NUM_SPINES))" || echo "Ranks 0..3 -> P-cores 0..7 | Spines 0..$((NUM_SPINES-1)) -> E-cores 8..$((7 + NUM_SPINES))" )"
-echo "  Collision   : Cross-rack elephant flow (${ELEPHANT_MBPS} Mbps, h0:50021 -> h2:52001) hashed by kernel onto spine${HOT_SPINE} ($((NUM_SPINES - 1))/${NUM_SPINES} spines clean)"
 echo "  Transport   : $( [[ "$USE_RXE" -eq 1 ]] && echo "Kernel Soft-RoCEv2 (rdma_rxe0, UDP 4791, MTU 4096)" || echo "Routed Clos Ethernet + GPU GDR (run with 'sudo $0 --rxe' for rdma_rxe)" )"
 echo "==============================================================================================================================="
 
@@ -361,11 +501,12 @@ run_clos_case() {
     local port_base="$5"
 
     flush_spine_stats
-    local b0=() e0=() d0=()
+    local b0=() e0=() d0=() roce0=0
     for ((s = 0; s < NUM_SPINES; s++)); do
         b0+=("$(read_stat_val "$WORK_TMP/spine${s}.stats" tot_app_tx_bytes)")
         e0+=("$(read_stat_val "$WORK_TMP/spine${s}.stats" tot_app_ecn_marks)")
         d0+=("$(read_stat_val "$WORK_TMP/spine${s}.stats" tot_app_tail_drops)")
+        roce0=$(( roce0 + $(read_stat_val "$WORK_TMP/spine${s}.stats" tot_app_roce_pkts) ))
     done
 
     local rcv_err0=0
@@ -375,15 +516,9 @@ run_clos_case() {
         rcv_err0=$(( rcv_err0 + ${re:-0} ))
     done
 
-    local num_gpus=0
-    local drm_cards=()
-    shopt -s nullglob
-    drm_cards=(/sys/class/drm/card[0-9]*)
-    shopt -u nullglob
-    num_gpus="${#drm_cards[@]}"
     local gpu_fec_be="auto"
     local vk_mode="1"
-    if [[ "$num_gpus" -le 1 ]]; then
+    if [[ "$NUM_GPUS" -le 1 ]]; then
         # Avoid 4-process single-GPU KFD/RADV queue preemption against RCCL persistent Ring kernels
         gpu_fec_be="cpu"
         vk_mode="0"
@@ -392,17 +527,19 @@ run_clos_case() {
     local rank_pids=()
     for r in 0 1 2 3; do
         local h_ns="vxf_h${r}"
-        local extra_args=(--train-step --clos-fabric --master "10.10.0.2:${port_base}" --rank "$r" --nranks 4 --ifname eth0 --iters "$ITERS" --label-tag "$label")
+        local gpu_idx=$(( NUM_GPUS > 0 ? (r % NUM_GPUS) : 0 ))
+        local extra_args=(--train-step --clos-fabric --gpu "$gpu_idx" --master "10.10.0.2:${port_base}" --rank "$r" --nranks 4 --ifname eth0 --iters "$ITERS" --label-tag "$label")
+        [[ "$USE_NO_SGEMM" -eq 1 ]] && extra_args+=(--no-sgemm)
         local env_vars=(
             VXFEC_NCCL_SO_PATH="$ROOT_DIR/build-nosim/libnccl-vxfec.so"
             NCCL_SOCKET_IFNAME=eth0
             NCCL_MAX_NCHANNELS=2
             VXFEC_NCCL_IFNAMES=eth0
             VXFEC_NCCL_PORTS="$nports"
-            VXFEC_NCCL_MAX_RATE_MBPS="$HOST_NIC_MBPS"
             VXFEC_NCCL_GPU_BACKEND="$gpu_fec_be"
             VXFEC_NCCL_VULKAN="$vk_mode"
         )
+        [[ "$HOST_NIC_MBPS" -gt 0 ]] && env_vars+=(VXFEC_NCCL_MAX_RATE_MBPS="$HOST_NIC_MBPS")
         if [[ "$mode" == "native-ib" ]]; then
             extra_args+=(--native-ib --ibv-devs rxe0:1)
             env_vars+=(NCCL_IB_HCA="=rxe0:1" NCCL_IB_ROCE_VERSION_NUM=2)
@@ -456,15 +593,32 @@ run_clos_case() {
         cat "$WORK_TMP/r0.err" >&2 || true
         return 1
     fi
+    local roce1=0
+    for ((s = 0; s < NUM_SPINES; s++)); do
+        roce1=$(( roce1 + $(read_stat_val "$WORK_TMP/spine${s}.stats" tot_app_roce_pkts) ))
+    done
+    local roce_pkts=$(( roce1 - roce0 ))
+
+    if [[ "$mode" == "native-ib" || "$mode" == "vxfec-ibv" ]]; then
+        if [[ "$roce_pkts" -le 0 ]]; then
+            echo "  [FAILED] $label: expected RoCEv2 (UDP/4791) wire frames on Clos spines, got 0" >&2
+            cat "$WORK_TMP/r0.err" >&2 || true
+            return 1
+        fi
+    fi
+
+    local hot_bytes=$(( $(read_stat_val "$WORK_TMP/spine${HOT_SPINE}.stats" tot_app_tx_bytes) - b0[HOT_SPINE] ))
     local hot_mb clean_mb=0 hot_e hot_d clean_e=0 clean_d=0
-    hot_mb="$(awk -v a="${b0[$HOT_SPINE]}" -v b="$(read_stat_val "$WORK_TMP/spine${HOT_SPINE}.stats" tot_app_tx_bytes)" 'BEGIN{printf "%.1f", (b-a)/1048576.0}')"
+    hot_mb="$(awk -v x="$hot_bytes" 'BEGIN{printf "%.1f", x/1048576.0}')"
     hot_e=$(( $(read_stat_val "$WORK_TMP/spine${HOT_SPINE}.stats" tot_app_ecn_marks) - e0[HOT_SPINE] ))
     hot_d=$(( $(read_stat_val "$WORK_TMP/spine${HOT_SPINE}.stats" tot_app_tail_drops) - d0[HOT_SPINE] ))
 
     local clean_bytes_sum=0
     local per_spine_str=""
     for ((s = 0; s < NUM_SPINES; s++)); do
-        [[ "$s" -eq "$HOT_SPINE" ]] && continue
+        if [[ "$ELEPHANT_ACTIVE" -eq 1 && "$s" -eq "$HOT_SPINE" ]]; then
+            continue
+        fi
         local sb1 se1 sd1 db sm
         sb1="$(read_stat_val "$WORK_TMP/spine${s}.stats" tot_app_tx_bytes)"
         se1="$(read_stat_val "$WORK_TMP/spine${s}.stats" tot_app_ecn_marks)"
@@ -493,19 +647,58 @@ run_clos_case() {
         return 1
     fi
     grep -E "Solo GPU|Training Collective|---|MoE AllToAll|DP AllReduce" "$WORK_TMP/r0.out"
-    echo "  [Clos Telemetry] spine${HOT_SPINE}(hot): ${hot_mb} MiB, ECN=${hot_e}, TailDrops=${hot_d} | $((NUM_SPINES-1)) clean spines: ${clean_mb} MiB (${per_spine_str# }), ECN=${clean_e}, TailDrops=${clean_d} | HostRcvDrops=${rcv_drops}"
+    local roce_tag=""
+    if [[ "$mode" == "native-ib" || "$mode" == "vxfec-ibv" ]]; then
+        roce_tag=" | RoCEv2Pkts=${roce_pkts}"
+    fi
+    if [[ "$ELEPHANT_ACTIVE" -eq 1 ]]; then
+        local hit_tag="NO"
+        (( hot_bytes >= 131072 )) && hit_tag="YES"
+        echo "  [Clos Telemetry] spine${HOT_SPINE}(hot, hit=${hit_tag}): ${hot_mb} MiB, ECN=${hot_e}, TailDrops=${hot_d} | $((NUM_SPINES-1)) clean spines: ${clean_mb} MiB (${per_spine_str# }), ECN=${clean_e}, TailDrops=${clean_d} | HostRcvDrops=${rcv_drops}${roce_tag}"
+    else
+        echo "  [Clos Telemetry] ${NUM_SPINES} clean spines (0 elephant): ${clean_mb} MiB (${per_spine_str# }), ECN=${clean_e}, TailDrops=${clean_d} | HostRcvDrops=${rcv_drops}${roce_tag}"
+    fi
 }
 
-if [[ "$USE_RXE" -eq 1 ]]; then
-    run_clos_case "Stock NCCL_IB RC"         native-ib rc   1             29610
-    run_clos_case "1-QP RoCE SACK"           vxfec-ibv sack 1             29620
-    run_clos_case "${SPRAY_PORTS}-QP vxfec UC" vxfec-ibv auto "$SPRAY_PORTS" 29630
-else
-    run_clos_case "1-Flow GBN"               vxfec-udp gbn  1             29610
-    run_clos_case "1-Flow SACK"              vxfec-udp sack 1             29620
-    run_clos_case "${SPRAY_PORTS}-Flow SACK"  vxfec-udp sack "$SPRAY_PORTS" 29630
-    run_clos_case "${SPRAY_PORTS}-Flow vxfec" vxfec-udp auto "$SPRAY_PORTS" 29640
+run_transport_matrix() {
+    local prefix="$1"
+    local base_port="$2"
+    if [[ "$USE_RXE" -eq 1 ]]; then
+        run_clos_case "${prefix}Stock NCCL_IB RC"           native-ib rc   1              "$((base_port + 0))"
+        run_clos_case "${prefix}1-QP RoCE SACK"             vxfec-ibv sack 1              "$((base_port + 10))"
+        run_clos_case "${prefix}${SPRAY_PORTS}-QP vxfec UC" vxfec-ibv auto "$SPRAY_PORTS" "$((base_port + 20))"
+    else
+        run_clos_case "${prefix}1-Flow GBN"                 vxfec-udp gbn  1              "$((base_port + 0))"
+        run_clos_case "${prefix}1-Flow SACK"                vxfec-udp sack 1              "$((base_port + 10))"
+        run_clos_case "${prefix}${SPRAY_PORTS}-Flow SACK"   vxfec-udp sack "$SPRAY_PORTS" "$((base_port + 20))"
+        run_clos_case "${prefix}${SPRAY_PORTS}-Flow vxfec"  vxfec-udp auto "$SPRAY_PORTS" "$((base_port + 30))"
+    fi
+}
+
+NEXT_PORT_BASE=29610
+if [[ "$CLEAN_CONTROL" -eq 1 && "$ELEPHANT_MBPS" -gt 0 ]]; then
+    echo ""
+    echo ">>> Phase 1: Clean Fabric Control (0 Mbps cross-traffic across all ${NUM_SPINES} spines)"
+    run_transport_matrix "Clean " "$NEXT_PORT_BASE"
+    NEXT_PORT_BASE=$(( NEXT_PORT_BASE + 100 ))
 fi
+
+if [[ "$ELEPHANT_MBPS" -gt 0 ]]; then
+    start_elephant
+    echo ""
+    echo ">>> Elephant Cross-Traffic Active: ${ELEPHANT_MBPS} Mbps (h0:50021 -> h2:52001) hashed onto spine${HOT_SPINE} ($((NUM_SPINES - 1))/${NUM_SPINES} spines clean)"
+fi
+
+for ((t = 1; t <= TRIALS; t++)); do
+    trial_prefix=""
+    if [[ "$TRIALS" -gt 1 ]]; then
+        echo ""
+        echo ">>> Placement Trial ${t}/${TRIALS}"
+        trial_prefix="[T${t}] "
+    fi
+    run_transport_matrix "$trial_prefix" "$NEXT_PORT_BASE"
+    NEXT_PORT_BASE=$(( NEXT_PORT_BASE + 100 ))
+done
 
 echo ""
 echo "==============================================================================================================================="

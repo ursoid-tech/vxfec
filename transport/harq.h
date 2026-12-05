@@ -833,15 +833,22 @@ typedef struct {
     uint64_t rate_Bps;
     uint64_t min_rate_Bps;
     uint64_t max_rate_Bps;
+    uint64_t target_rate_Bps;
+    uint64_t target_cwnd_bytes;
     uint64_t max_burst_bytes;
     double tokens_bytes;
     uint64_t last_refill_ns;
+    uint64_t last_cut_ns;
+    uint64_t last_rec_ns;
+    uint64_t rec_acked_bytes;
     uint64_t min_rtt_ns;
     uint64_t min_rtt_stamp_ns;
     uint64_t srtt_ns;
     uint64_t target_qdelay_ns;
     double ecn_alpha;
     double cong_level;
+    double cut_sev;
+    uint32_t fast_rec_steps;
 } harq_pacer_t;
 
 static inline void harq_pacer_init(harq_pacer_t *p, uint64_t init_cwnd, uint64_t min_cwnd, uint64_t max_cwnd, uint64_t min_rate_Bps,
@@ -870,16 +877,23 @@ static inline void harq_pacer_init(harq_pacer_t *p, uint64_t init_cwnd, uint64_t
     p->rate_Bps = max_rate_Bps;
     p->min_rate_Bps = min_rate_Bps;
     p->max_rate_Bps = max_rate_Bps;
+    p->target_rate_Bps = max_rate_Bps;
+    p->target_cwnd_bytes = init_cwnd;
     p->max_burst_bytes = 1024ULL * 1024ULL;
     uint64_t init_tok = (init_cwnd < p->max_burst_bytes) ? init_cwnd : p->max_burst_bytes;
     p->tokens_bytes = (double)init_tok;
     p->last_refill_ns = now_ns;
+    p->last_cut_ns = 0u;
+    p->last_rec_ns = now_ns;
+    p->rec_acked_bytes = 0u;
     p->min_rtt_ns = 0u;
     p->min_rtt_stamp_ns = now_ns;
     p->srtt_ns = 0u;
     p->target_qdelay_ns = target_qdelay_ns;
     p->ecn_alpha = 0.0;
     p->cong_level = 0.0;
+    p->cut_sev = 0.0;
+    p->fast_rec_steps = 0u;
 }
 
 static inline uint64_t harq_pacer_budget(harq_pacer_t *p, uint64_t inflight_bytes, uint64_t now_ns)
@@ -912,17 +926,19 @@ static inline void harq_pacer_consume(harq_pacer_t *p, uint64_t sent_bytes)
     p->tokens_bytes = (sb >= p->tokens_bytes) ? 0.0 : (p->tokens_bytes - sb);
 }
 
-static inline bool harq_pacer_on_ack(harq_pacer_t *p, uint64_t acked_bytes, uint64_t rtt_ns, uint32_t rx_pkts, uint32_t ecn_ce_pkts)
+/* DCQCN-style ECN/delay reaction point with 1-RTT cut cooldown and 5-step R_T midpoint recovery */
+static inline bool harq_pacer_on_ack_at(harq_pacer_t *p, uint64_t acked_bytes, uint64_t rtt_ns, uint32_t rx_pkts,
+                                        uint32_t ecn_ce_pkts, uint64_t now_ns)
 {
     if (!p)
         return false;
 
     if (rtt_ns > 0u) {
-        bool expired =
-            (p->last_refill_ns >= p->min_rtt_stamp_ns && (p->last_refill_ns - p->min_rtt_stamp_ns) >= HARQ_MIN_RTT_WINDOW_NS);
+        uint64_t stamp_now = (now_ns > 0u) ? now_ns : p->last_refill_ns;
+        bool expired = (stamp_now >= p->min_rtt_stamp_ns && (stamp_now - p->min_rtt_stamp_ns) >= HARQ_MIN_RTT_WINDOW_NS);
         if (p->min_rtt_ns == 0u || rtt_ns <= p->min_rtt_ns || expired) {
             p->min_rtt_ns = rtt_ns;
-            p->min_rtt_stamp_ns = p->last_refill_ns;
+            p->min_rtt_stamp_ns = stamp_now;
         }
         p->srtt_ns = (p->srtt_ns == 0u) ? rtt_ns : ((7u * p->srtt_ns + rtt_ns) / 8u);
     }
@@ -931,7 +947,7 @@ static inline bool harq_pacer_on_ack(harq_pacer_t *p, uint64_t acked_bytes, uint
     if (rx_pkts > 0u && ecn_ce_pkts > 0u)
         ecn_frac = (ecn_ce_pkts >= rx_pkts) ? 1.0 : ((double)ecn_ce_pkts / (double)rx_pkts);
 
-    p->ecn_alpha = 0.875 * p->ecn_alpha + 0.125 * ecn_frac;
+    p->ecn_alpha = (p->ecn_alpha == 0.0 && ecn_ce_pkts > 0u) ? (0.125 * ecn_frac) : (0.9375 * p->ecn_alpha + 0.0625 * ecn_frac);
     if (ecn_ce_pkts == 0u && p->ecn_alpha < 1e-4)
         p->ecn_alpha = 0.0;
 
@@ -953,6 +969,12 @@ static inline bool harq_pacer_on_ack(harq_pacer_t *p, uint64_t acked_bytes, uint
     uint64_t qdelay_ns = (rtt_ns > p->min_rtt_ns && p->min_rtt_ns > 0u) ? (rtt_ns - p->min_rtt_ns) : 0u;
     bool delay_cong = (p->target_qdelay_ns > 0u && qdelay_ns > p->target_qdelay_ns);
 
+    uint64_t cooldown_ns = (p->srtt_ns > 0u) ? p->srtt_ns : 50000ULL;
+    if (cooldown_ns < 20000ULL)
+        cooldown_ns = 20000ULL;
+    if (cooldown_ns > 5000000ULL)
+        cooldown_ns = 5000000ULL;
+
     if (ecn_ce_pkts > 0u || delay_cong) {
         double sev_ecn = (ecn_ce_pkts > 0u) ? ((ecn_frac > p->ecn_alpha) ? ecn_frac : p->ecn_alpha) : 0.0;
         double sev_del = (delay_cong && rtt_ns > 0u) ? ((double)(qdelay_ns - p->target_qdelay_ns) / (double)rtt_ns) : 0.0;
@@ -962,13 +984,31 @@ static inline bool harq_pacer_on_ack(harq_pacer_t *p, uint64_t acked_bytes, uint
         if (sev > 0.80)
             sev = 0.80;
 
+        bool in_cooldown =
+            (now_ns > 0u && p->last_cut_ns > 0u && now_ns >= p->last_cut_ns && (now_ns - p->last_cut_ns) < cooldown_ns);
         double factor = 1.0 - 0.5 * sev;
-        uint64_t next_cwnd = (uint64_t)((double)p->cwnd_bytes * factor);
+        if (in_cooldown) {
+            if (sev <= p->cut_sev + 0.05)
+                return false;
+            /* apply only the incremental ratio so cumulative cut over 1 RTT matches max_sev */
+            factor /= (1.0 - 0.5 * p->cut_sev);
+            p->cut_sev = sev;
+        } else {
+            p->target_rate_Bps = p->rate_Bps;
+            p->target_cwnd_bytes = p->cwnd_bytes;
+            p->fast_rec_steps = 0u;
+            p->rec_acked_bytes = 0u;
+            p->last_cut_ns = now_ns;
+            p->last_rec_ns = now_ns;
+            p->cut_sev = sev;
+        }
+
+        uint64_t next_cwnd = (uint64_t)((double)p->cwnd_bytes * factor + 0.5);
         if (next_cwnd < p->min_cwnd_bytes)
             next_cwnd = p->min_cwnd_bytes;
         p->cwnd_bytes = next_cwnd;
 
-        uint64_t next_rate = (uint64_t)((double)p->rate_Bps * factor);
+        uint64_t next_rate = (uint64_t)((double)p->rate_Bps * factor + 0.5);
         if (next_rate < p->min_rate_Bps)
             next_rate = p->min_rate_Bps;
         p->rate_Bps = next_rate;
@@ -978,14 +1018,54 @@ static inline bool harq_pacer_on_ack(harq_pacer_t *p, uint64_t acked_bytes, uint
         return true;
     }
 
-    uint64_t cwnd_inc = acked_bytes / 8u;
-    if (cwnd_inc < 4096u)
-        cwnd_inc = 4096u;
-    p->cwnd_bytes = (p->max_cwnd_bytes - p->cwnd_bytes > cwnd_inc) ? (p->cwnd_bytes + cwnd_inc) : p->max_cwnd_bytes;
+    if (p->cwnd_bytes >= p->target_cwnd_bytes) {
+        uint64_t cwnd_inc = acked_bytes / 8u;
+        if (cwnd_inc < 4096u)
+            cwnd_inc = 4096u;
+        p->cwnd_bytes = (p->max_cwnd_bytes - p->cwnd_bytes > cwnd_inc) ? (p->cwnd_bytes + cwnd_inc) : p->max_cwnd_bytes;
+        p->target_cwnd_bytes = p->cwnd_bytes;
+    }
 
-    uint64_t rate_inc = p->rate_Bps / 16u + p->min_rate_Bps / 16u;
-    p->rate_Bps = (p->max_rate_Bps - p->rate_Bps > rate_inc) ? (p->rate_Bps + rate_inc) : p->max_rate_Bps;
+    p->rec_acked_bytes += acked_bytes;
+    uint64_t byte_quantum = p->cwnd_bytes / 2u;
+    if (byte_quantum < 65536ULL)
+        byte_quantum = 65536ULL;
+    bool timer_due = (now_ns > 0u && now_ns >= p->last_rec_ns && (now_ns - p->last_rec_ns) >= cooldown_ns);
+    if (now_ns == 0u || p->rec_acked_bytes >= byte_quantum || timer_due) {
+        p->rec_acked_bytes = 0u;
+        if (now_ns > 0u)
+            p->last_rec_ns = now_ns;
+
+        if (p->cwnd_bytes < p->target_cwnd_bytes) {
+            uint64_t mid_cwnd = p->cwnd_bytes + (p->target_cwnd_bytes - p->cwnd_bytes + 1u) / 2u;
+            p->cwnd_bytes = (mid_cwnd > p->max_cwnd_bytes) ? p->max_cwnd_bytes : mid_cwnd;
+        }
+
+        uint64_t r_ai = p->max_rate_Bps / 40u;
+        if (r_ai < p->min_rate_Bps / 16u)
+            r_ai = p->min_rate_Bps / 16u;
+        if (r_ai == 0u)
+            r_ai = 1u;
+
+        if (p->fast_rec_steps < 5u && p->rate_Bps < p->target_rate_Bps) {
+            p->rate_Bps += (p->target_rate_Bps - p->rate_Bps + 1u) / 2u;
+            p->fast_rec_steps++;
+        } else {
+            p->target_rate_Bps = (p->max_rate_Bps - p->target_rate_Bps > r_ai) ? (p->target_rate_Bps + r_ai) : p->max_rate_Bps;
+            if (p->rate_Bps < p->target_rate_Bps)
+                p->rate_Bps += (p->target_rate_Bps - p->rate_Bps + 1u) / 2u;
+        }
+        if (p->max_rate_Bps - p->rate_Bps <= r_ai / 2u) {
+            p->rate_Bps = p->max_rate_Bps;
+            p->target_rate_Bps = p->max_rate_Bps;
+        }
+    }
     return false;
+}
+
+static inline bool harq_pacer_on_ack(harq_pacer_t *p, uint64_t acked_bytes, uint64_t rtt_ns, uint32_t rx_pkts, uint32_t ecn_ce_pkts)
+{
+    return harq_pacer_on_ack_at(p, acked_bytes, rtt_ns, rx_pkts, ecn_ce_pkts, 0u);
 }
 
 static inline uint32_t harq_clamp_proactive_parity(uint32_t raw_p0, double cong_level)

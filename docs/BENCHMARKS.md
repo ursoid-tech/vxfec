@@ -36,11 +36,12 @@ The probe checks InfiniBand device topology and actual GPU-memory registration r
 
 ## Local Clos benchmark
 
-Run the namespace-based two-leaf/eight-spine ECMP testbed, optionally using kernel Soft-RoCE:
+Run the namespace-based two-leaf/eight-spine ECMP testbed (intra-pod `200 us` 1-way / WRED default, or `--wan` for `1.5 ms` cross-pod/metro with BDP-scaled MMU/WRED thresholds), using `--smoke` for fast validation or `--bench` (`--iters 100 --trials 3 --clean-control`) for multi-placement benchmarking:
 
 ```sh
-./scripts/rocev2_clos/run_rocev2_clos.sh --spines 8 --iters 20
-sudo ./scripts/rocev2_clos/run_rocev2_clos.sh --rxe --spines 8 --iters 20
+./scripts/rocev2_clos/run_rocev2_clos.sh --smoke
+./scripts/rocev2_clos/run_rocev2_clos.sh --wan --smoke
+sudo ./scripts/rocev2_clos/run_rocev2_clos.sh --rxe --bench
 ```
 
 The launcher requires `ethtool` and disables and verifies segmentation/coalescing offloads on every virtual-link endpoint so congestion and shaping counters describe individual Ethernet frames. Unexpected aggregates, truncation, socket drops or fatal forwarding errors invalidate the run. Intentional MMU tail drops remain valid benchmark events.

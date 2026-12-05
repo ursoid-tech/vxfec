@@ -1,14 +1,12 @@
 /*
- * clos_switch.c - Self-contained Spine Switch MMU Emulator, Netlink TBF Shaper,
- *                 and ECMP Elephant Cross-Traffic Generator for 2-Leaf/2-Spine Clos tests.
+ * clos_switch.c - spine switch MMU emulator and ECMP elephant cross-traffic generator
  *
- * Forwards real L2 Ethernet / RoCEv2 (UDP 4791) / UDP frames between two Leaf uplinks
+ * forwards real L2 Ethernet / RoCEv2 (UDP 4791) / UDP frames between two leaf uplinks
  * using AF_PACKET + PACKET_VNET_HDR (preserving veth CHECKSUM_PARTIAL offloads) with:
- *   - Token-bucket line-rate shaping (Mbps)
- *   - Shared egress MMU buffer (bytes) with hard tail-drop overflow
- *   - Hardware-style K_min ECN marking (rewrites IPv4 ECT -> CE + RFC 1624 header csum)
- *   - Configurable 1-way wire propagation delay (us)
- *   - Optional native NETLINK_ROUTE RTM_NEWQDISC sch_tbf kernel qdisc installer
+ *   - token-bucket line-rate serializer (Mbps) draining the bounded egress MMU buffer
+ *   - shared egress MMU buffer (bytes) with hard tail-drop overflow
+ *   - hardware-style K_min ECN marking (rewrites IPv4 ECT -> CE + RFC 1624 header csum)
+ *   - decoupled 1-way wire propagation delay pipe (us) downstream of MMU serialization
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -43,7 +41,9 @@
 #endif
 
 #define MAX_FRAME_BUF 16384u
-#define RING_CAP 2048u
+#define RING_CAP 8192u
+#define ROCEV2_UDP_PORT 4791u
+#define ELEPHANT_UDP_PORT 52001u
 
 static volatile sig_atomic_t g_stop = 0;
 static volatile sig_atomic_t g_flush = 0;
@@ -64,21 +64,26 @@ static inline uint64_t mono_ns(void)
 }
 
 typedef struct {
-    uint64_t arrival_ns;
+    uint64_t deliver_ns;
     uint32_t len;      /* includes sizeof(struct virtio_net_hdr) */
     uint32_t wire_len; /* Ethernet frame bytes on wire */
     bool is_elephant;
+    bool is_rocev2;
     _Alignas(8) uint8_t data[MAX_FRAME_BUF];
 } switch_pkt_t;
 
 typedef struct {
     switch_pkt_t *ring;
     uint32_t head;
-    uint32_t cnt;
+    uint32_t wire_cnt; /* serialized frames in flight on the wire delay pipe */
+    uint32_t cnt;      /* unserialized frames occupying the switch MMU queue */
     uint64_t q_bytes;
     uint64_t peak_q_bytes;
     uint64_t mmu_cap_bytes;
     uint64_t ecn_min_bytes;
+    uint64_t ecn_max_bytes;
+    uint32_t ecn_pmax_ppm;
+    uint64_t rng_state;
     uint64_t delay_ns;
     double rate_Bps;
     double burst_cap_bytes;
@@ -93,6 +98,7 @@ typedef struct {
     uint64_t app_tx_bytes;
     uint64_t app_ecn_marks;
     uint64_t app_tail_drops;
+    uint64_t app_roce_pkts;
     uint64_t rx_truncated;
     uint64_t rx_gso;
     uint64_t rx_errors;
@@ -100,22 +106,30 @@ typedef struct {
     uint64_t tx_errors;
 } switch_port_q_t;
 
-static bool is_elephant_frame(const uint8_t *frame, size_t frame_len)
+static uint16_t ipv4_udp_dport(const uint8_t *frame, size_t frame_len)
 {
-    if (frame_len < sizeof(struct ethhdr) + sizeof(struct iphdr) + 8u)
-        return false;
+    if (frame_len < sizeof(struct ethhdr) + sizeof(struct iphdr) + 4u)
+        return 0u;
     const struct ethhdr *eth = (const struct ethhdr *)frame;
-    if (ntohs(eth->h_proto) != ETH_P_IP)
-        return false;
-    const struct iphdr *iph = (const struct iphdr *)(frame + sizeof(struct ethhdr));
+    uint16_t proto = ntohs(eth->h_proto);
+    size_t l3_off = sizeof(struct ethhdr);
+    if (proto == ETH_P_8021Q && frame_len >= l3_off + 4u + sizeof(struct iphdr) + 4u) {
+        uint16_t inner;
+        memcpy(&inner, frame + l3_off + 2u, sizeof(inner));
+        proto = ntohs(inner);
+        l3_off += 4u;
+    }
+    if (proto != ETH_P_IP)
+        return 0u;
+    const struct iphdr *iph = (const struct iphdr *)(frame + l3_off);
     if (iph->version != 4u || iph->ihl < 5u || iph->protocol != IPPROTO_UDP)
-        return false;
-    size_t l4_off = sizeof(struct ethhdr) + (size_t)iph->ihl * 4u;
+        return 0u;
+    size_t l4_off = l3_off + (size_t)iph->ihl * 4u;
     if (frame_len < l4_off + 4u)
-        return false;
+        return 0u;
     uint16_t dport_be;
     memcpy(&dport_be, frame + l4_off + 2u, sizeof(dport_be));
-    return ntohs(dport_be) == 52001u;
+    return ntohs(dport_be);
 }
 
 static void maybe_mark_ipv4_ecn_ce(uint8_t *frame, size_t frame_len, uint64_t *ecn_counter)
@@ -207,7 +221,33 @@ static int open_raw_port(const char *ifname, int *out_ifindex)
     return fd;
 }
 
-static void init_port_q(switch_port_q_t *q, double rate_mbps, uint64_t mmu_kb, uint64_t ecn_kb, uint64_t delay_us, uint64_t now)
+static uint64_t switch_next_rand64(uint64_t *state)
+{
+    uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31u);
+}
+
+/* DCQCN/WRED linear probabilistic marking between K_min and K_max up to P_max */
+static bool should_mark_wred_ecn(switch_port_q_t *q)
+{
+    if (q->ecn_min_bytes == 0u || q->q_bytes < q->ecn_min_bytes)
+        return false;
+    if (q->q_bytes >= q->ecn_max_bytes || q->ecn_max_bytes <= q->ecn_min_bytes || q->ecn_pmax_ppm >= 1000000u)
+        return true;
+    if (q->ecn_pmax_ppm == 0u)
+        return false;
+    uint64_t span = q->ecn_max_bytes - q->ecn_min_bytes;
+    uint64_t numer = (uint64_t)q->ecn_pmax_ppm * (q->q_bytes - q->ecn_min_bytes);
+    uint64_t prob_ppm = numer / span;
+    if (prob_ppm == 0u)
+        return false;
+    return (switch_next_rand64(&q->rng_state) % 1000000ULL) < prob_ppm;
+}
+
+static void init_port_q_wred(switch_port_q_t *q, double rate_mbps, uint64_t mmu_kb, uint64_t ecn_min_kb, uint64_t ecn_max_kb,
+                             uint32_t ecn_pmax_ppm, uint64_t delay_us, uint64_t now)
 {
     memset(q, 0, sizeof(*q));
     q->ring = (switch_pkt_t *)calloc(RING_CAP, sizeof(switch_pkt_t));
@@ -216,12 +256,21 @@ static void init_port_q(switch_port_q_t *q, double rate_mbps, uint64_t mmu_kb, u
         exit(1);
     }
     q->mmu_cap_bytes = mmu_kb * 1024ULL;
-    q->ecn_min_bytes = ecn_kb * 1024ULL;
+    q->ecn_min_bytes = ecn_min_kb * 1024ULL;
+    q->ecn_max_bytes = (ecn_max_kb > ecn_min_kb ? ecn_max_kb : ecn_min_kb) * 1024ULL;
+    q->ecn_pmax_ppm = (ecn_pmax_ppm > 1000000u) ? 1000000u : ecn_pmax_ppm;
+    q->rng_state = 0xD0C0C4E123456789ULL;
     q->delay_ns = delay_us * 1000ULL;
     q->rate_Bps = rate_mbps * 125000.0;
-    q->burst_cap_bytes = 65536.0;
+    q->burst_cap_bytes = (double)MAX_FRAME_BUF;
     q->tokens_bytes = q->burst_cap_bytes;
     q->last_ns = now;
+}
+
+static inline void init_port_q(switch_port_q_t *q, double rate_mbps, uint64_t mmu_kb, uint64_t ecn_kb, uint64_t delay_us,
+                               uint64_t now)
+{
+    init_port_q_wred(q, rate_mbps, mmu_kb, ecn_kb, ecn_kb, 1000000u, delay_us, now);
 }
 
 static bool rx_into_queue(int in_fd, switch_port_q_t *q, uint64_t now)
@@ -262,22 +311,30 @@ static bool rx_into_queue(int in_fd, switch_port_q_t *q, uint64_t now)
         }
 
         uint32_t wire_len = (uint32_t)((size_t)n - sizeof(struct virtio_net_hdr));
-        bool is_ele = is_elephant_frame(tmp + sizeof(struct virtio_net_hdr), wire_len);
+        uint16_t dport = ipv4_udp_dport(tmp + sizeof(struct virtio_net_hdr), wire_len);
+        bool is_ele = (dport == ELEPHANT_UDP_PORT);
+        bool is_roce = (dport == ROCEV2_UDP_PORT);
         q->rx_pkts++;
 
-        if (q->cnt >= RING_CAP || q->q_bytes + wire_len > q->mmu_cap_bytes) {
+        if (q->q_bytes + wire_len > q->mmu_cap_bytes) {
             q->tail_drops++;
             if (!is_ele)
                 q->app_tail_drops++;
             continue;
         }
+        if (q->wire_cnt + q->cnt >= RING_CAP) {
+            q->rx_errors++;
+            fprintf(stderr, "switch: propagation ring capacity (%u frames) exhausted\n", RING_CAP);
+            return false;
+        }
 
-        uint32_t tail = (q->head + q->cnt) & (RING_CAP - 1u);
+        uint32_t tail = (q->head + q->wire_cnt + q->cnt) & (RING_CAP - 1u);
         switch_pkt_t *slot = &q->ring[tail];
-        slot->arrival_ns = now;
+        slot->deliver_ns = now;
         slot->len = (uint32_t)n;
         slot->wire_len = wire_len;
         slot->is_elephant = is_ele;
+        slot->is_rocev2 = is_roce;
         memcpy(slot->data, tmp, (size_t)n);
 
         q->cnt++;
@@ -285,7 +342,7 @@ static bool rx_into_queue(int in_fd, switch_port_q_t *q, uint64_t now)
         if (q->q_bytes > q->peak_q_bytes)
             q->peak_q_bytes = q->q_bytes;
 
-        if (q->ecn_min_bytes > 0u && q->q_bytes >= q->ecn_min_bytes) {
+        if (should_mark_wred_ecn(q)) {
             uint64_t pre_ecn = q->ecn_marks;
             maybe_mark_ipv4_ecn_ce(slot->data + sizeof(struct virtio_net_hdr), wire_len, &q->ecn_marks);
             if (!is_ele && q->ecn_marks > pre_ecn)
@@ -293,6 +350,35 @@ static bool rx_into_queue(int in_fd, switch_port_q_t *q, uint64_t now)
         }
     }
     return true;
+}
+
+static int send_wire_frame(int out_fd, const struct sockaddr_ll *dst, const switch_pkt_t *pkt, switch_port_q_t *q)
+{
+    for (;;) {
+        ssize_t s = sendto(out_fd, pkt->data, pkt->len, MSG_DONTWAIT, (const struct sockaddr *)dst, sizeof(*dst));
+        if (s < 0 && errno == EINTR)
+            continue;
+        if (s < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS))
+            return 0;
+        if (s != (ssize_t)pkt->len) {
+            q->tx_errors++;
+            if (s < 0)
+                perror("switch sendto");
+            else
+                fprintf(stderr, "switch: short frame send (%zd/%u bytes)\n", s, pkt->len);
+            return -1;
+        }
+        if (s > 0) {
+            q->tx_pkts++;
+            q->tx_bytes += pkt->wire_len;
+            if (!pkt->is_elephant) {
+                q->app_tx_bytes += pkt->wire_len;
+                if (pkt->is_rocev2)
+                    q->app_roce_pkts++;
+            }
+        }
+        return 1;
+    }
 }
 
 static bool tx_from_queue(int out_fd, int out_ifidx, switch_port_q_t *q, uint64_t now)
@@ -311,37 +397,58 @@ static bool tx_from_queue(int out_fd, int out_ifidx, switch_port_q_t *q, uint64_
     dst.sll_ifindex = out_ifidx;
     dst.sll_protocol = htons(ETH_P_ALL);
 
-    while (q->cnt > 0u) {
+    /* drain serialized frames whose wire propagation delay has elapsed */
+    while (q->wire_cnt > 0u) {
         switch_pkt_t *front = &q->ring[q->head];
-        if (now < front->arrival_ns + q->delay_ns)
+        if (now < front->deliver_ns)
             break;
+        int rc = send_wire_frame(out_fd, &dst, front, q);
+        if (rc < 0)
+            return false;
+        if (rc == 0)
+            break;
+        q->head = (q->head + 1u) & (RING_CAP - 1u);
+        q->wire_cnt--;
+    }
+
+    /* serialize MMU queue at line rate so wire propagation never occupies switch MMU */
+    while (q->cnt > 0u) {
+        uint32_t mmu_head = (q->head + q->wire_cnt) & (RING_CAP - 1u);
+        switch_pkt_t *front = &q->ring[mmu_head];
         if (q->tokens_bytes < (double)front->wire_len)
             break;
 
-        ssize_t s = sendto(out_fd, front->data, front->len, MSG_DONTWAIT, (const struct sockaddr *)&dst, sizeof(dst));
-        if (s < 0 && errno == EINTR)
+        if (q->delay_ns == 0u && q->wire_cnt == 0u) {
+            int rc = send_wire_frame(out_fd, &dst, front, q);
+            if (rc < 0)
+                return false;
+            if (rc == 0)
+                break;
+            q->tokens_bytes -= (double)front->wire_len;
+            q->q_bytes = (front->wire_len <= q->q_bytes) ? (q->q_bytes - front->wire_len) : 0u;
+            q->head = (q->head + 1u) & (RING_CAP - 1u);
+            q->cnt--;
             continue;
-        if (s < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS))
-            break;
-        if (s != (ssize_t)front->len) {
-            q->tx_errors++;
-            if (s < 0)
-                perror("switch sendto");
-            else
-                fprintf(stderr, "switch: short frame send (%zd/%u bytes)\n", s, front->len);
-            return false;
         }
 
         q->tokens_bytes -= (double)front->wire_len;
         q->q_bytes = (front->wire_len <= q->q_bytes) ? (q->q_bytes - front->wire_len) : 0u;
-        q->head = (q->head + 1u) & (RING_CAP - 1u);
+        front->deliver_ns = now + q->delay_ns;
         q->cnt--;
-        if (s > 0) {
-            q->tx_pkts++;
-            q->tx_bytes += front->wire_len;
-            if (!front->is_elephant)
-                q->app_tx_bytes += front->wire_len;
-        }
+        q->wire_cnt++;
+    }
+
+    while (q->wire_cnt > 0u) {
+        switch_pkt_t *front = &q->ring[q->head];
+        if (now < front->deliver_ns)
+            break;
+        int rc = send_wire_frame(out_fd, &dst, front, q);
+        if (rc < 0)
+            return false;
+        if (rc == 0)
+            break;
+        q->head = (q->head + 1u) & (RING_CAP - 1u);
+        q->wire_cnt--;
     }
     return true;
 }
@@ -385,11 +492,12 @@ static void write_stats_file(const char *path, const switch_port_q_t *ab, const 
             "ba_tx_pkts=%" PRIu64 " ba_tx_bytes=%" PRIu64 " ba_ecn_marks=%" PRIu64 " ba_tail_drops=%" PRIu64
             " ba_peak_q_bytes=%" PRIu64 "\n"
             "tot_tx_pkts=%" PRIu64 " tot_tx_bytes=%" PRIu64 " tot_ecn_marks=%" PRIu64 " tot_tail_drops=%" PRIu64
-            " tot_app_tx_bytes=%" PRIu64 " tot_app_ecn_marks=%" PRIu64 " tot_app_tail_drops=%" PRIu64 "\n",
+            " tot_app_tx_bytes=%" PRIu64 " tot_app_ecn_marks=%" PRIu64 " tot_app_tail_drops=%" PRIu64 " tot_app_roce_pkts=%" PRIu64
+            "\n",
             ab->tx_pkts, ab->tx_bytes, ab->ecn_marks, ab->tail_drops, ab->peak_q_bytes, ba->tx_pkts, ba->tx_bytes, ba->ecn_marks,
             ba->tail_drops, ba->peak_q_bytes, ab->tx_pkts + ba->tx_pkts, ab->tx_bytes + ba->tx_bytes, ab->ecn_marks + ba->ecn_marks,
             ab->tail_drops + ba->tail_drops, ab->app_tx_bytes + ba->app_tx_bytes, ab->app_ecn_marks + ba->app_ecn_marks,
-            ab->app_tail_drops + ba->app_tail_drops);
+            ab->app_tail_drops + ba->app_tail_drops, ab->app_roce_pkts + ba->app_roce_pkts);
     fprintf(fp,
             "stat_seq=%" PRIu64 " valid=%u ab_rx_truncated=%" PRIu64 " ba_rx_truncated=%" PRIu64 " ab_rx_gso=%" PRIu64
             " ba_rx_gso=%" PRIu64 " ab_rx_errors=%" PRIu64 " ba_rx_errors=%" PRIu64 " ab_socket_drops=%" PRIu64
@@ -404,7 +512,10 @@ static void write_stats_file(const char *path, const switch_port_q_t *ab, const 
 static int cmd_switch(int argc, char **argv)
 {
     if (argc < 9) {
-        fprintf(stderr, "Usage: %s switch <if_a> <if_b> <rate_mbps> <mmu_kb> <ecn_kb> <delay_us> <stats_file>\n", argv[0]);
+        fprintf(stderr,
+                "Usage: %s switch <if_a> <if_b> <rate_mbps> <mmu_kb> <ecn_min_kb> <delay_us> <stats_file> "
+                "[<ecn_max_kb> <ecn_pmax_pct>]\n",
+                argv[0]);
         return 1;
     }
     const char *if_a = argv[2];
@@ -414,6 +525,13 @@ static int cmd_switch(int argc, char **argv)
     uint64_t ecn_kb = (uint64_t)strtoull(argv[6], NULL, 10);
     uint64_t delay_us = (uint64_t)strtoull(argv[7], NULL, 10);
     const char *stats_path = argv[8];
+    uint64_t ecn_max_kb = (argc >= 10) ? (uint64_t)strtoull(argv[9], NULL, 10) : ecn_kb;
+    double pmax_pct = (argc >= 11) ? atof(argv[10]) : 100.0;
+    if (pmax_pct < 0.0)
+        pmax_pct = 0.0;
+    if (pmax_pct > 100.0)
+        pmax_pct = 100.0;
+    uint32_t ecn_pmax_ppm = (uint32_t)(pmax_pct * 10000.0 + 0.5);
 
     if (rate_mbps < 1.0)
         rate_mbps = 100.0;
@@ -432,8 +550,9 @@ static int cmd_switch(int argc, char **argv)
 
     uint64_t now = mono_ns();
     switch_port_q_t q_ab, q_ba;
-    init_port_q(&q_ab, rate_mbps, mmu_kb, ecn_kb, delay_us, now);
-    init_port_q(&q_ba, rate_mbps, mmu_kb, ecn_kb, delay_us, now);
+    init_port_q_wred(&q_ab, rate_mbps, mmu_kb, ecn_kb, ecn_max_kb, ecn_pmax_ppm, delay_us, now);
+    init_port_q_wred(&q_ba, rate_mbps, mmu_kb, ecn_kb, ecn_max_kb, ecn_pmax_ppm, delay_us, now);
+    q_ba.rng_state ^= 0x5555555555555555ULL;
     write_stats_file(stats_path, &q_ab, &q_ba);
 
     uint64_t last_stat_ns = now;
@@ -456,7 +575,7 @@ static int cmd_switch(int argc, char **argv)
             last_stat_ns = now;
         }
 
-        if (q_ab.cnt == 0u && q_ba.cnt == 0u) {
+        if (q_ab.cnt == 0u && q_ab.wire_cnt == 0u && q_ba.cnt == 0u && q_ba.wire_cnt == 0u) {
             struct pollfd pfds[2] = {
                 {.fd = fd_a, .events = POLLIN},
                 {.fd = fd_b, .events = POLLIN},

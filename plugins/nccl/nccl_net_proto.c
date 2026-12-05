@@ -5621,7 +5621,7 @@ bool vxf_progress_send_comm(vxfec_send_comm_t *comm)
                 /* once SWRR has deflected off hot ports, <= 3.1% marks from weight=1 probes pin the hot port without throttling
                  * clean spines */
                 uint32_t pacer_ce = (comm->has_nonuniform_weights && newly_rx >= 32u && delta_ce * 32u <= newly_rx) ? 0u : delta_ce;
-                if (harq_pacer_on_ack(&comm->pacer, acked_b, rtt_ns, newly_rx, pacer_ce))
+                if (harq_pacer_on_ack_at(&comm->pacer, acked_b, rtt_ns, newly_rx, pacer_ce, now_ns))
                     atomic_fetch_add_explicit(&vxf_st_tx_cnp_events, 1, memory_order_relaxed);
                 tx_bootstrap_srtt(req, now_ns);
                 tx_update_ecn_port_weights(req, ctrl.ecn_port_mask, delta_ce);
@@ -5642,7 +5642,7 @@ bool vxf_progress_send_comm(vxfec_send_comm_t *comm)
             uint32_t pacer_ce = (comm->has_nonuniform_weights && delta_rx >= 32u && delta_ce * 32u <= delta_rx) ? 0u : delta_ce;
             uint64_t rem_acked_b = (req->total_bytes > req->win_acked_bytes) ? (req->total_bytes - req->win_acked_bytes) : 0u;
             if (rem_acked_b > 0u || pacer_ce > 0u || rtt_ns > 0u || req->win_rx_pkts == 0u) {
-                if (harq_pacer_on_ack(&comm->pacer, rem_acked_b, rtt_ns, delta_rx ? delta_rx : 1u, pacer_ce))
+                if (harq_pacer_on_ack_at(&comm->pacer, rem_acked_b, rtt_ns, delta_rx ? delta_rx : 1u, pacer_ce, now_ns))
                     atomic_fetch_add_explicit(&vxf_st_tx_cnp_events, 1, memory_order_relaxed);
             }
             uint32_t sum_tx_pkts = 0u;

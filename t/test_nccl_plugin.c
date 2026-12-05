@@ -261,6 +261,35 @@ static bool test_harq_math(void)
     if (low_pacer.max_rate_Bps != 500000ULL || low_pacer.min_rate_Bps != 125000ULL || low_pacer.rate_Bps != 500000ULL)
         return false;
 
+    /* DCQCN 1-RTT rate-cut cooldown, mid-RTT escalation envelope, and 5-step R_T midpoint recovery */
+    harq_pacer_t dcqcn;
+    harq_pacer_init(&dcqcn, 512 * 1024, 32 * 1024, 4 * 1024 * 1024, 10000000ULL, 1000000000ULL, 200000ULL, 1000ULL);
+    (void)harq_pacer_on_ack_at(&dcqcn, 65536u, 100000ULL, 16u, 0u, 100000ULL);
+    uint32_t cuts = 0u;
+    for (uint32_t k = 0u; k < 8u; k++) {
+        if (harq_pacer_on_ack_at(&dcqcn, 16384u, 0u, 16u, 13u, 200000ULL + k * 5000ULL))
+            cuts++;
+    }
+    if (cuts != 1u || dcqcn.cong_level < 0.70 || dcqcn.rate_Bps < 590000000ULL || dcqcn.rate_Bps > 600000000ULL)
+        return false;
+
+    /* clean RTT steps binary-search back toward saved R_T before entering R_AI */
+    (void)harq_pacer_on_ack_at(&dcqcn, 16384u, 100000ULL, 16u, 0u, 350000ULL);
+    (void)harq_pacer_on_ack_at(&dcqcn, 16384u, 100000ULL, 16u, 0u, 460000ULL);
+    if (dcqcn.rate_Bps < 895000000ULL || dcqcn.rate_Bps > 905000000ULL)
+        return false;
+    for (uint32_t k = 0u; k < 8u; k++)
+        (void)harq_pacer_on_ack_at(&dcqcn, 16384u, 100000ULL, 16u, 0u, 570000ULL + k * 110000ULL);
+    if (dcqcn.rate_Bps != 1000000000ULL)
+        return false;
+
+    /* mid-RTT escalation from 10% CE to 80% CE applies exact single-RTT envelope */
+    dcqcn.ecn_alpha = 0.0;
+    if (!harq_pacer_on_ack_at(&dcqcn, 16384u, 100000ULL, 20u, 2u, 2000000ULL) || dcqcn.rate_Bps != 950000000ULL)
+        return false;
+    if (!harq_pacer_on_ack_at(&dcqcn, 16384u, 0u, 20u, 16u, 2005000ULL) || dcqcn.rate_Bps != 600000000ULL)
+        return false;
+
     /* Per-port SWRR weight deflection and recovery */
     int32_t pw[4] = {16, 16, 16, 16};
     for (int i = 0; i < 4; i++) {
