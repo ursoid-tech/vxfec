@@ -272,7 +272,58 @@ static bool test_harq_math(void)
     bool nonunif = true;
     for (int i = 0; i < 16; i++)
         nonunif = harq_update_port_weights(pw, 4, 0x0u, 16);
-    return (!nonunif && pw[0] == 16);
+    if (nonunif || pw[0] != 16)
+        return false;
+
+    /* Precomputed O(1) Smooth WRR ring: exact period counts, discrepancy < 2, and water-filling AIMD recovery */
+    static const int32_t skew8[8] = {13, 7, 5, 3, 2, 1, 1, 1};
+    swrr_ring_t sr;
+    swrr_ring_init(&sr, 8u, 0x123456789ABCDEF1ULL);
+    swrr_ring_set_weights(&sr, skew8, 8u);
+    uint32_t sum_sw = 0u;
+    uint32_t ring_hits[8] = {0};
+    for (uint32_t i = 0u; i < 8u; i++)
+        sum_sw += sr.w[i];
+    if (sum_sw != sr.m)
+        return false;
+    uint8_t sr_seq[256];
+    for (uint32_t t = 0u; t < 256u; t++) {
+        uint32_t p = swrr_ring_next(&sr);
+        if (p >= 8u)
+            return false;
+        if (t < sr.m)
+            ring_hits[p]++;
+        sr_seq[t] = (uint8_t)p;
+    }
+    for (uint32_t i = 0u; i < 8u; i++) {
+        if (ring_hits[i] != sr.w[i])
+            return false;
+    }
+    for (uint32_t a = 0u; a < 128u; a++) {
+        uint32_t cnt[8] = {0};
+        for (uint32_t b_end = a + 1u; b_end <= a + 128u; b_end++) {
+            cnt[sr_seq[b_end - 1u]]++;
+            double win = (double)(b_end - a);
+            for (uint32_t p = 0u; p < 8u; p++) {
+                double diff = (double)cnt[p] - win * ((double)sr.w[p] / (double)sr.m);
+                if (diff < 0.0)
+                    diff = -diff;
+                if (diff > 2.0)
+                    return false;
+            }
+        }
+    }
+    swrr_ring_init(&sr, 4u, 0ULL);
+    uint32_t pinned = 0u;
+    if (!swrr_ring_update(&sr, 0u, 0x1u, &pinned, 0xFu, false) || sr.w[0] != 1u || pinned != 0x1u)
+        return false;
+    for (int step = 0; step < 16; step++)
+        (void)swrr_ring_update(&sr, 0u, 0u, &pinned, 0u, true);
+    if (sr.w[0] != 1u || pinned != 0x1u)
+        return false;
+    for (int step = 0; step < 16; step++)
+        nonunif = swrr_ring_update(&sr, 0u, 0u, &pinned, 0x1u, true);
+    return (!nonunif && pinned == 0u && sr.w[0] == 16u && sr.w[1] == 16u && sr.w[2] == 16u && sr.w[3] == 16u);
 }
 
 static bool test_ifname_filter_syntax(void)

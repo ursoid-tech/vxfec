@@ -47,7 +47,6 @@
 #define IPTOS_ECN_CE 0x03u
 #endif
 
-#define VXFEC_PORT_WEIGHT_MAX 16
 #define VXFEC_CTRL_CMSG_BYTES 32u
 
 #define VXFEC_NET_MAGIC 0x56584638u /* "VXF8" */
@@ -618,8 +617,7 @@ struct vxfec_send_comm {
     struct sockaddr_in peer_data[VXFEC_MAX_PORTS];
     bool ctrl_connected;
     bool data_connected;
-    int32_t swrr_cur[VXFEC_MAX_PORTS];
-    int32_t port_weights[VXFEC_MAX_PORTS];
+    swrr_ring_t swrr_ring;
     uint32_t loss_evicted_mask;
     bool has_nonuniform_weights;
     uint32_t cookie;
@@ -805,7 +803,7 @@ struct vxfec_recv_comm {
     vxfec_ibv_mr_t *ibv_rep_mr;
     atomic_bool ibv_failed;
     struct sockaddr_in peer_data[VXFEC_MAX_PORTS];
-    int32_t swrr_cur[VXFEC_MAX_PORTS];
+    swrr_ring_t swrr_ring;
     uint32_t cookie;
     uint64_t peer_srtt_ns;
     vxfec_accept_node_t *accept_node;
