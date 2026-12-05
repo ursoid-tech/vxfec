@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "vxfec_rs_cauchy.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -17,7 +19,7 @@ extern "C" {
 /* regime-aware codec selection across Cauchy RS8 MDS and RaptorQ */
 typedef enum {
     VXFEC_CODEC_AUTO = 0,
-    VXFEC_CODEC_RS_CAUCHY8 = 1, /* GF(256) Cauchy MDS: K + M <= 256, ir_slack = 0 */
+    VXFEC_CODEC_RS_CAUCHY8 = 1, /* GF(256) Cauchy MDS: K + M <= VXFEC_RS8_MAX_SHARDS, ir_slack = 0 */
     VXFEC_CODEC_RQ_GF2 = 2,     /* H=0 pure-GF(2) RQ fountain (NANORQ_HAS_GF2_MODE) */
     VXFEC_CODEC_RQ_GF256 = 3,   /* RFC 6330 RQ with GF(256) HDPC, ir_slack = 2 */
 } vxfec_codec_t;
@@ -26,7 +28,7 @@ static inline vxfec_codec_t vxfec_select_codec(uint32_t K, uint32_t max_repairs,
 {
     if (K == 0u)
         return VXFEC_CODEC_RQ_GF256;
-    if (!rateless && K <= 200u && max_repairs > 0u && max_repairs <= 256u - K)
+    if (!rateless && K <= 200u && max_repairs > 0u && max_repairs <= VXFEC_RS8_MAX_SHARDS - K)
         return VXFEC_CODEC_RS_CAUCHY8;
 #ifdef NANORQ_HAS_GF2_MODE
     if (K >= 48u)

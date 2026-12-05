@@ -1403,7 +1403,7 @@ static bool test_rs8_to_rq_promotion_integrity(const ncclNet_v8_t *net, void (*g
                                                void (*set_codec)(const char *))
 {
     /*
-     * force RS8 mode at K=240 (307,200 B at T=1280 -> only 16 RS8 parity slots 240..255)
+     * force RS8 mode at K=240 (307,200 B at T=1280 with at most 16 RS8 parity slots)
      * and also test 81,920 B (K=64 at T=1280) under heavy burst loss so RS8 repair space
      * is exhausted after RS8 parity packets have already been buffered at RX.
      */

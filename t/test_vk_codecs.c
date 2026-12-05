@@ -1615,7 +1615,7 @@ static bool test_cauchy_rs8_case(vxfec_vk_ctx *ctx, uint32_t K, uint32_t M, uint
     vxfec_vk_buf_free(ctx, d_buf);
     d_buf = NULL;
 
-    /* Verify 100% bit-for-bit wire compatibility with nanors / GameStream: C[m, k] = inv((M + k) ^ m). */
+    /* Verify bit-for-bit wire compatibility with the selected nanors matrix. */
     if (K + M <= 255u) {
         uint8_t *ref_par = (uint8_t *)calloc(M, T);
         if (!ref_par)
@@ -1623,7 +1623,11 @@ static bool test_cauchy_rs8_case(vxfec_vk_ctx *ctx, uint32_t K, uint32_t M, uint
         for (uint32_t m = 0; m < M; m++) {
             uint8_t *dst = ref_par + (size_t)m * T;
             for (uint32_t k = 0; k < K; k++) {
+#if RS8_USE_GAMESTREAM
                 uint8_t coef = GF2_8_INV[(M + k) ^ m];
+#else
+                uint8_t coef = GF2_8_INV[GF2_8_EXP[254u - k] ^ GF2_8_EXP[m]];
+#endif
                 uint32_t lc = GF2_8_LOG[coef];
                 const uint8_t *src = sys_orig + (size_t)k * T;
                 for (uint32_t b = 0; b < T; b++) {
@@ -1633,7 +1637,7 @@ static bool test_cauchy_rs8_case(vxfec_vk_ctx *ctx, uint32_t K, uint32_t M, uint
             }
         }
         if (memcmp(ref_par, par_gpu, (size_t)M * T) != 0) {
-            fprintf(stderr, "FAIL: GameStream / nanors reference vs Vulkan GPU parity mismatch K=%u M=%u\n", K, M);
+            fprintf(stderr, "FAIL: nanors reference vs Vulkan GPU parity mismatch K=%u M=%u\n", K, M);
             free(ref_par);
             goto cleanup;
         }
@@ -1814,8 +1818,15 @@ static bool test_cauchy_rs8_exp_gen(vxfec_vk_ctx *ctx)
         }
     }
 
-    /* K + M == 256 must be rejected for VXFEC_RS8_GEN_CAUCHY_EXP */
-    if (vxfec_rs8_encode_plan_new_ex(NULL, VXFEC_RS8_GEN_CAUCHY_EXP, 200u, 56u, pm0, 4u) != NULL)
+    /* Only the GameStream generator supports a 256-shard block. */
+    vxfec_rs8_plan *exp_boundary = vxfec_rs8_encode_plan_new_ex(NULL, VXFEC_RS8_GEN_CAUCHY_EXP, 200u, 56u, pm0, 4u);
+    vxfec_rs8_plan *gs_boundary = vxfec_rs8_encode_plan_new_ex(NULL, VXFEC_RS8_GEN_CAUCHY, 200u, 56u, pm0, 4u);
+    vxfec_rs8_plan *default_boundary = vxfec_rs8_encode_plan_new(NULL, 200u, 56u, pm0, 4u);
+    bool boundary_ok = !exp_boundary && gs_boundary && (default_boundary != NULL) == (RS8_USE_GAMESTREAM != 0);
+    vxfec_rs8_plan_free(NULL, default_boundary);
+    vxfec_rs8_plan_free(NULL, gs_boundary);
+    vxfec_rs8_plan_free(NULL, exp_boundary);
+    if (!boundary_ok)
         return false;
 
     static const struct {
@@ -1909,6 +1920,7 @@ int main(void)
 #endif
     if (K_max == 0 || vxfec_select_codec(256u, 56u, false) != exp_rq ||
         vxfec_select_codec(128u, 32u, false) != VXFEC_CODEC_RS_CAUCHY8 ||
+        vxfec_select_codec(200u, 56u, false) != (RS8_USE_GAMESTREAM ? VXFEC_CODEC_RS_CAUCHY8 : exp_rq) ||
         vxfec_select_codec(128u, UINT32_MAX, false) == VXFEC_CODEC_RS_CAUCHY8 ||
         vxfec_select_codec(16u, 250u, false) != VXFEC_CODEC_RQ_GF256) {
         fprintf(stderr, "FAIL: self-contained vxfec_fec.h codec selection check\n");
@@ -2036,7 +2048,10 @@ int main(void)
     struct {
         uint32_t K, M, T, Z, erasures;
     } rs8_cases[] = {
-        {1, 1, 4, 1, 1}, {10, 6, 20, 3, 5}, {64, 16, 1280, 8, 12}, {200, 55, 1280, 4, 24}, {200, 56, 1280, 4, 24},
+        {1, 1, 4, 1, 1}, {10, 6, 20, 3, 5}, {64, 16, 1280, 8, 12}, {200, 55, 1280, 4, 24},
+#if RS8_USE_GAMESTREAM
+        {200, 56, 1280, 4, 24},
+#endif
     };
     for (size_t i = 0; i < sizeof(rs8_cases) / sizeof(rs8_cases[0]); i++) {
         if (!test_cauchy_rs8_case(ctx, rs8_cases[i].K, rs8_cases[i].M, rs8_cases[i].T, rs8_cases[i].Z, rs8_cases[i].erasures)) {

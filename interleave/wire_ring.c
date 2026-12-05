@@ -1,4 +1,5 @@
 #include "vxfec_interleave.h"
+#include "vxfec_rs_cauchy.h"
 #include "nanorq_core.h"
 #include "nanorq_ops.h"
 #include "util.h"
@@ -1041,7 +1042,7 @@ vxfec_wire_ring *vxfec_wire_ring_new_ex(vxfec_vk_ctx *ctx, int codec, uint32_t Z
     if (!ctx || (!enable_tx && !enable_rx) || (!is_rateless && codec != VXFEC_WIRE_MDS) || Z == 0 || Z > (1u << 28u) || K == 0 ||
         P == 0 || (uint64_t)K + (uint64_t)P > 65535u || stride < 16u || (stride & 15u) != 0)
         return NULL;
-    if (codec == VXFEC_WIRE_MDS && (K > 255u || P > 256u - K || P > 256u))
+    if (codec == VXFEC_WIRE_MDS && (K >= VXFEC_RS8_MAX_SHARDS || P > VXFEC_RS8_MAX_SHARDS - K))
         return NULL;
     if (is_rateless && P > 1024u)
         return NULL;

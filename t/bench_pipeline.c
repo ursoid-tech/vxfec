@@ -6,6 +6,7 @@
  */
 
 #include "vxfec_interleave.h"
+#include "vxfec_rs_cauchy.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -932,8 +933,9 @@ int main(void)
            discrete ? "Discrete GPU" : "Integrated/Software", vxfec_vk_is_dedicated_compute(ctx) ? 1 : 0,
            vxfec_vk_queue_family(ctx), (double)vxfec_vk_max_storage_buffer_bytes(ctx) / (1024.0 * 1024.0 * 1024.0));
 
-    bool ok1 = run_pipeline_suite(ctx, t_lo, 200u, 56u, 4096u, true);
-    bool ok2 = run_pipeline_suite(ctx, t_hi, 200u, 56u, 4096u, false);
+    const uint32_t K = 200u, P = VXFEC_RS8_MAX_SHARDS - K;
+    bool ok1 = run_pipeline_suite(ctx, t_lo, K, P, 4096u, true);
+    bool ok2 = run_pipeline_suite(ctx, t_hi, K, P, 4096u, false);
 
     vxfec_vk_ctx_free(ctx);
     return (ok1 && ok2) ? 0 : 1;

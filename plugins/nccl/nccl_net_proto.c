@@ -1613,7 +1613,8 @@ static bool tx_spray_repair_batch(vxfec_tx_slot_t *req, uint8_t flags, const uin
                 }
                 uint8_t rx_rslot = 0u;
                 if (can_rdma_rep && eff_lkey != 0u && e >= req->K && (e - req->K) < 64u &&
-                    (flags != WIRE_FLAG_RS_CAUCHY8 || e < 256u) && tx_alloc_rx_rep_slot(comm, req, now_ns, &rx_rslot)) {
+                    (flags != WIRE_FLAG_RS_CAUCHY8 || e < VXFEC_RS8_MAX_SHARDS) &&
+                    tx_alloc_rx_rep_slot(comm, req, now_ns, &rx_rslot)) {
                     uint32_t rq = (uint32_t)rx_rslot % ibv_num_qps;
                     uint32_t imm = pack_rdma_repair_imm(req->rdma_rslot, req->rdma_token, need_ack_last && is_final_pkt, rx_rslot,
                                                         req->gen_idx, e - req->K);
@@ -1764,10 +1765,10 @@ static bool tx_spray_coded_repairs(vxfec_tx_slot_t *req, uint8_t flags, uint32_t
 static tx_repair_result_t tx_generate_and_spray_repairs_rs8(vxfec_tx_slot_t *req, uint32_t start_esi, uint32_t count,
                                                             bool proactive, bool need_ack_last, uint64_t now_ns)
 {
-    if (start_esi < req->K || start_esi >= 256u)
+    if (start_esi < req->K || start_esi >= VXFEC_RS8_MAX_SHARDS)
         return TX_REPAIR_FAILED;
-    if (start_esi + count > 256u)
-        count = 256u - start_esi;
+    if (count > VXFEC_RS8_MAX_SHARDS - start_esi)
+        count = VXFEC_RS8_MAX_SHARDS - start_esi;
     if (count == 0u)
         return TX_REPAIR_SENT;
 
@@ -1777,7 +1778,7 @@ static tx_repair_result_t tx_generate_and_spray_repairs_rs8(vxfec_tx_slot_t *req
 
     size_t in_bytes = (size_t)req->K * req->sym_T;
     size_t out_bytes = (size_t)count * req->sym_T;
-    uint32_t rs_m = 256u - req->K;
+    uint32_t rs_m = VXFEC_RS8_MAX_SHARDS - req->K;
     bool has_vram_src = (req->mr && req->mr->ptr_type == NCCL_PTR_CUDA && vxf_mr_has_gpu_buf(req->mr));
     bool want_ibv_out = (req->comm && req->comm->ibv_ep && !req->comm->ibv_failed);
 
@@ -1840,7 +1841,7 @@ static tx_repair_result_t tx_generate_and_spray_repairs(vxfec_tx_slot_t *req, ui
     if (count == 0u)
         return TX_REPAIR_SENT;
     if (req->codec == VXFEC_CODEC_RS_CAUCHY8) {
-        if (start_esi + count <= 256u)
+        if (start_esi + count <= VXFEC_RS8_MAX_SHARDS)
             return tx_generate_and_spray_repairs_rs8(req, start_esi, count, proactive, need_ack_last, now_ns);
         req->codec = choose_rq_overflow_codec(req->K, req->comm ? req->comm->features : 0u, &req->wire_flags);
         req->codec_promoted = true;
@@ -2689,7 +2690,7 @@ static int rx_try_rs8_decode(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot)
     uint32_t missing = K - slot->rx_sys_cnt;
     if (missing == 0u)
         return 1;
-    if (K > 255u || slot->rx_rep_cnt < missing)
+    if (K >= VXFEC_RS8_MAX_SHARDS || slot->rx_rep_cnt < missing)
         return -1;
 
     uint8_t erased_k[256];
@@ -2703,13 +2704,13 @@ static int rx_try_rs8_decode(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot)
     uint32_t p_idx = 0;
     for (uint32_t r = 0; r < slot->rx_rep_cnt && p_idx < missing; r++) {
         uint32_t esi = slot->rep_esis[r];
-        if (esi >= K && esi < 256u)
+        if (esi >= K && esi < VXFEC_RS8_MAX_SHARDS)
             parity_m[p_idx++] = (uint8_t)(esi - K);
     }
     if (p_idx < missing)
         return -1;
 
-    uint32_t rs_m = 256u - K;
+    uint32_t rs_m = VXFEC_RS8_MAX_SHARDS - K;
     const vxfec_mr_t *prefer_mr = slot->bound_req ? slot->bound_req->mr : NULL;
 
     if (slot->direct_vram && slot->bound_req && slot->bound_req->mr && slot->bound_req->mr->ptr_type == NCCL_PTR_CUDA &&
@@ -2723,7 +2724,7 @@ static int rx_try_rs8_decode(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot)
             uint32_t rep_cur = 0u;
             for (uint32_t r = 0; r < slot->rx_rep_cnt && rep_cur < missing; r++) {
                 uint32_t esi = slot->rep_esis[r];
-                if (esi >= K && esi < 256u) {
+                if (esi >= K && esi < VXFEC_RS8_MAX_SHARDS) {
                     memcpy(st + (size_t)erased_k[rep_cur] * slot->sym_T, slot->rep_data + (size_t)r * slot->sym_T, slot->sym_T);
                     rep_cur++;
                 }
@@ -2759,7 +2760,7 @@ static int rx_try_rs8_decode(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot)
         uint32_t rep_cur = 0u;
         for (uint32_t r = 0; r < slot->rx_rep_cnt && rep_cur < missing; r++) {
             uint32_t esi = slot->rep_esis[r];
-            if (esi >= K && esi < 256u) {
+            if (esi >= K && esi < VXFEC_RS8_MAX_SHARDS) {
                 memcpy(compact_v + (size_t)erased_k[rep_cur] * slot->sym_T, slot->rep_data + (size_t)r * slot->sym_T, slot->sym_T);
                 rep_cur++;
             }
@@ -2811,7 +2812,7 @@ static int rx_try_rs8_decode(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot)
     uint32_t rep_cursor = 0;
     for (uint32_t r = 0; r < slot->rx_rep_cnt && rep_cursor < missing; r++) {
         uint32_t esi = slot->rep_esis[r];
-        if (esi >= K && esi < 256u) {
+        if (esi >= K && esi < VXFEC_RS8_MAX_SHARDS) {
             memcpy(compact + (size_t)erased_k[rep_cursor] * slot->sym_T, slot->rep_data + (size_t)r * slot->sym_T, slot->sym_T);
             rep_cursor++;
         }
@@ -3305,7 +3306,7 @@ static int rx_poll_vk_decode(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot)
 
     bool cpu_ok = false;
     if (slot->vk_compact) {
-        uint32_t rs_m = 256u - slot->K;
+        uint32_t rs_m = VXFEC_RS8_MAX_SHARDS - slot->K;
         if (vxfec_rs8_decode_compact_cpu(slot->K, rs_m, slot->vk_compact, slot->sym_T, job->rs8_erased_k, job->rs8_parity_m,
                                          slot->vk_missing)) {
             uint8_t *sys_base = rx_slot_sys_base(comm, slot);
@@ -3473,7 +3474,7 @@ static void rx_evaluate_slot(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot, uin
         rx_send_sack_missing(comm, slot);
     } else if (dec.action == HARQ_IR_PARITY) {
         uint32_t start_esi = (slot->max_rep_esi >= slot->K) ? (slot->max_rep_esi + 1u) : slot->K;
-        if (slot->flags == WIRE_FLAG_RS_CAUCHY8 && start_esi + dec.request_count > 256u) {
+        if (slot->flags == WIRE_FLAG_RS_CAUCHY8 && start_esi + dec.request_count > VXFEC_RS8_MAX_SHARDS) {
             if (slot->tail_seen && slot->last_fb_ns == 0u && (now_ns - slot->tail_seen_ns) < 2500000ULL)
                 return;
             uint8_t promo_flag = WIRE_FLAG_RQ_GF256;
@@ -3562,7 +3563,7 @@ static void rx_apply_direct_rep_sym(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *sl
             rx_send_win_ack(comm, slot);
         return;
     }
-    if (slot->flags == WIRE_FLAG_RS_CAUCHY8 && esi >= 256u) {
+    if (slot->flags == WIRE_FLAG_RS_CAUCHY8 && esi >= VXFEC_RS8_MAX_SHARDS) {
         if (need_win_ack && slot->rx_sys_cnt < slot->K)
             rx_send_win_ack(comm, slot);
         return;
@@ -4028,7 +4029,7 @@ static void rx_process_wire_pkt(vxfec_recv_comm_t *comm, uint32_t p, const uint8
                 rx_send_win_ack(comm, slot);
             return;
         }
-        if (slot->flags == WIRE_FLAG_RS_CAUCHY8 && hdr.esi >= 256u) {
+        if (slot->flags == WIRE_FLAG_RS_CAUCHY8 && hdr.esi >= VXFEC_RS8_MAX_SHARDS) {
             if (need_win_ack && slot->rx_sys_cnt < slot->K)
                 rx_send_win_ack(comm, slot);
             return;
@@ -4891,7 +4892,7 @@ static void tx_spawn_ready_generations(vxfec_send_comm_t *comm)
 
             if (gen_bytes > 0u && req->wire_flags != WIRE_FLAG_NOFEC_GBN && req->wire_flags != WIRE_FLAG_SACK_ONLY) {
                 uint32_t slack = wire_flags_ir_slack(req->wire_flags, K);
-                uint32_t max_parity = (req->codec == VXFEC_CODEC_RS_CAUCHY8) ? (256u - K) : UINT32_MAX;
+                uint32_t max_parity = (req->codec == VXFEC_CODEC_RS_CAUCHY8) ? (VXFEC_RS8_MAX_SHARDS - K) : UINT32_MAX;
                 uint32_t clamped = 0u;
                 req->proactive_target =
                     harq_paced_iid_parity(K, comm->loss_ewma, slack, max_parity, comm->pacer.cong_level, &clamped);
@@ -5712,7 +5713,8 @@ bool vxf_progress_send_comm(vxfec_send_comm_t *comm)
                 if (start < proactive_end)
                     start = proactive_end;
                 uint32_t send_cnt = count;
-                if (codec_flag == WIRE_FLAG_RS_CAUCHY8 && (req->codec != VXFEC_CODEC_RS_CAUCHY8 || start + send_cnt > 256u)) {
+                if (codec_flag == WIRE_FLAG_RS_CAUCHY8 &&
+                    (req->codec != VXFEC_CODEC_RS_CAUCHY8 || start + send_cnt > VXFEC_RS8_MAX_SHARDS)) {
                     uint8_t promo_flag = WIRE_FLAG_RQ_GF256;
                     (void)choose_rq_overflow_codec(req->K, comm->features, &promo_flag);
                     send_cnt += wire_flags_ir_slack(promo_flag, req->K);
