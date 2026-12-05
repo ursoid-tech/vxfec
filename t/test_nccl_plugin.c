@@ -261,6 +261,35 @@ static bool test_harq_math(void)
     if (low_pacer.max_rate_Bps != 500000ULL || low_pacer.min_rate_Bps != 125000ULL || low_pacer.rate_Bps != 500000ULL)
         return false;
 
+    /* DCQCN 1-RTT rate-cut cooldown, mid-RTT escalation envelope, and 5-step R_T midpoint recovery */
+    harq_pacer_t dcqcn;
+    harq_pacer_init(&dcqcn, 512 * 1024, 32 * 1024, 4 * 1024 * 1024, 10000000ULL, 1000000000ULL, 200000ULL, 1000ULL);
+    (void)harq_pacer_on_ack_at(&dcqcn, 65536u, 100000ULL, 16u, 0u, 100000ULL);
+    uint32_t cuts = 0u;
+    for (uint32_t k = 0u; k < 8u; k++) {
+        if (harq_pacer_on_ack_at(&dcqcn, 16384u, 0u, 16u, 13u, 200000ULL + k * 5000ULL))
+            cuts++;
+    }
+    if (cuts != 1u || dcqcn.cong_level < 0.70 || dcqcn.rate_Bps < 590000000ULL || dcqcn.rate_Bps > 600000000ULL)
+        return false;
+
+    /* clean RTT steps binary-search back toward saved R_T before entering R_AI */
+    (void)harq_pacer_on_ack_at(&dcqcn, 16384u, 100000ULL, 16u, 0u, 350000ULL);
+    (void)harq_pacer_on_ack_at(&dcqcn, 16384u, 100000ULL, 16u, 0u, 460000ULL);
+    if (dcqcn.rate_Bps < 895000000ULL || dcqcn.rate_Bps > 905000000ULL)
+        return false;
+    for (uint32_t k = 0u; k < 8u; k++)
+        (void)harq_pacer_on_ack_at(&dcqcn, 16384u, 100000ULL, 16u, 0u, 570000ULL + k * 110000ULL);
+    if (dcqcn.rate_Bps != 1000000000ULL)
+        return false;
+
+    /* mid-RTT escalation from 10% CE to 80% CE applies exact single-RTT envelope */
+    dcqcn.ecn_alpha = 0.0;
+    if (!harq_pacer_on_ack_at(&dcqcn, 16384u, 100000ULL, 20u, 2u, 2000000ULL) || dcqcn.rate_Bps != 950000000ULL)
+        return false;
+    if (!harq_pacer_on_ack_at(&dcqcn, 16384u, 0u, 20u, 16u, 2005000ULL) || dcqcn.rate_Bps != 600000000ULL)
+        return false;
+
     /* Per-port SWRR weight deflection and recovery */
     int32_t pw[4] = {16, 16, 16, 16};
     for (int i = 0; i < 4; i++) {
@@ -272,7 +301,198 @@ static bool test_harq_math(void)
     bool nonunif = true;
     for (int i = 0; i < 16; i++)
         nonunif = harq_update_port_weights(pw, 4, 0x0u, 16);
-    return (!nonunif && pw[0] == 16);
+    if (nonunif || pw[0] != 16)
+        return false;
+
+    /* Precomputed O(1) Smooth WRR ring: exact period counts, discrepancy < 2, and water-filling AIMD recovery */
+    static const int32_t skew8[8] = {13, 7, 5, 3, 2, 1, 1, 1};
+    swrr_ring_t sr;
+    swrr_ring_init(&sr, 8u, 0x123456789ABCDEF1ULL);
+    swrr_ring_set_weights(&sr, skew8, 8u);
+    uint32_t sum_sw = 0u;
+    uint32_t ring_hits[8] = {0};
+    for (uint32_t i = 0u; i < 8u; i++)
+        sum_sw += sr.w[i];
+    if (sum_sw != sr.m)
+        return false;
+    uint8_t sr_seq[256];
+    for (uint32_t t = 0u; t < 256u; t++) {
+        uint32_t p = swrr_ring_next(&sr);
+        if (p >= 8u)
+            return false;
+        if (t < sr.m)
+            ring_hits[p]++;
+        sr_seq[t] = (uint8_t)p;
+    }
+    for (uint32_t i = 0u; i < 8u; i++) {
+        if (ring_hits[i] != sr.w[i])
+            return false;
+    }
+    for (uint32_t a = 0u; a < 128u; a++) {
+        uint32_t cnt[8] = {0};
+        for (uint32_t b_end = a + 1u; b_end <= a + 128u; b_end++) {
+            cnt[sr_seq[b_end - 1u]]++;
+            double win = (double)(b_end - a);
+            for (uint32_t p = 0u; p < 8u; p++) {
+                double diff = (double)cnt[p] - win * ((double)sr.w[p] / (double)sr.m);
+                if (diff < 0.0)
+                    diff = -diff;
+                if (diff > 2.0)
+                    return false;
+            }
+        }
+    }
+    swrr_ring_init(&sr, 4u, 0ULL);
+    uint32_t pinned = 0u;
+    if (!swrr_ring_update(&sr, 0u, 0x1u, &pinned, 0xFu, false) || sr.w[0] != 1u || pinned != 0x1u)
+        return false;
+    for (int step = 0; step < 16; step++)
+        (void)swrr_ring_update(&sr, 0u, 0u, &pinned, 0u, true);
+    if (sr.w[0] != 1u || pinned != 0x1u)
+        return false;
+    for (int step = 0; step < 16; step++)
+        nonunif = swrr_ring_update(&sr, 0u, 0u, &pinned, 0x1u, true);
+    if (nonunif || pinned != 0u || sr.w[0] != 16u || sr.w[1] != 16u || sr.w[2] != 16u || sr.w[3] != 16u)
+        return false;
+
+    /* non-power-of-two port counts must receive exact equal shares */
+    static const uint32_t np2_counts[] = {3u, 5u, 6u, 7u, 12u, 24u, 31u};
+    for (size_t c = 0u; c < sizeof(np2_counts) / sizeof(np2_counts[0]); c++) {
+        uint32_t np = np2_counts[c];
+        swrr_ring_init(&sr, np, 0xCAFEBABE12345678ULL + c);
+        if (sr.m != 16u * np || sr.nonuniform)
+            return false;
+        uint32_t hits[SWRR_RING_MAX_PORTS] = {0};
+        for (uint32_t t = 0u; t < sr.m; t++)
+            hits[swrr_ring_next(&sr)]++;
+        for (uint32_t i = 0u; i < np; i++) {
+            if (sr.w[i] != 16u || hits[i] != 16u)
+                return false;
+        }
+        int32_t eq_w[SWRR_RING_MAX_PORTS];
+        for (uint32_t i = 0u; i < np; i++)
+            eq_w[i] = 10;
+        swrr_ring_set_weights(&sr, eq_w, np);
+        if (sr.nonuniform)
+            return false;
+        memset(hits, 0, sizeof(hits));
+        for (uint32_t t = 0u; t < sr.m; t++)
+            hits[swrr_ring_next(&sr)]++;
+        for (uint32_t i = 0u; i < np; i++) {
+            if (hits[i] != 16u)
+                return false;
+        }
+    }
+
+    /* probe opportunities must survive 16-packet ACK-cadence ring updates and settle to O(1) */
+    for (uint32_t start_cur = 0u; start_cur < 128u; start_cur += 8u) {
+        swrr_ring_init(&sr, 8u, 0ULL);
+        sr.cursor = start_cur;
+        uint32_t pin8 = 0u;
+        (void)swrr_ring_update(&sr, 0u, 0x1u, &pin8, 0u, false);
+        uint32_t probes0 = 0u;
+        for (uint32_t win = 0u; win < 100u; win++) {
+            if ((win & 1u) == 0u)
+                (void)swrr_ring_update(&sr, 0x2u, 0u, &pin8, 0u, false);
+            else {
+                for (int r = 0; r < 8; r++)
+                    (void)swrr_ring_update(&sr, 0u, 0u, &pin8, 0u, true);
+            }
+            for (uint32_t pkt = 0u; pkt < 16u; pkt++) {
+                if (swrr_ring_next(&sr) == 0u)
+                    probes0++;
+            }
+        }
+        if (probes0 < 10u)
+            return false;
+    }
+    swrr_ring_init(&sr, 32u, 0x55AA55AA12345678ULL);
+    uint32_t pin32 = 0u;
+    (void)swrr_ring_update(&sr, 0x3u, 0x4u, &pin32, 0u, false);
+    if (sr.build_rem != sr.m)
+        return false;
+    for (uint32_t t = 0u; t < 2u * sr.m; t++)
+        (void)swrr_ring_next(&sr);
+    if (sr.build_rem != 0u)
+        return false;
+    uint32_t steady_hits[SWRR_RING_MAX_PORTS] = {0};
+    for (uint32_t t = 0u; t < sr.m; t++)
+        steady_hits[swrr_ring_next(&sr)]++;
+    for (uint32_t i = 0u; i < 32u; i++) {
+        if (steady_hits[i] != sr.w[i])
+            return false;
+    }
+
+    /* unprobed loss-evicted paths must stay at their floor even when > n - 4 paths are pinned */
+    swrr_ring_init(&sr, 8u, 0ULL);
+    uint32_t pin_many = 0u;
+    (void)swrr_ring_update(&sr, 0u, 0x7Fu, &pin_many, 0u, false);
+    if (pin_many != 0x7Fu || sr.w[7] != 121u)
+        return false;
+    for (uint32_t i = 0u; i < 7u; i++) {
+        if (sr.w[i] != 1u || sr.q_w[i] != SWRR_RING_Q_UNIT)
+            return false;
+    }
+    /* single clean probe on port 0 steps by 1 unit while ports 1..6 remain floored */
+    (void)swrr_ring_update(&sr, 0u, 0u, &pin_many, 0x1u, true);
+    if (sr.w[0] != 2u || sr.w[7] != 120u)
+        return false;
+    for (uint32_t i = 1u; i < 7u; i++) {
+        if (sr.w[i] != 1u || sr.q_w[i] != SWRR_RING_Q_UNIT)
+            return false;
+    }
+    /* subsequent ECN on port 7 must not spill weight onto unprobed loss-pinned ports 1..6 */
+    (void)swrr_ring_update(&sr, 0x80u, 0u, &pin_many, 0u, false);
+    for (uint32_t i = 1u; i < 7u; i++) {
+        if (sr.w[i] != 1u || sr.q_w[i] != SWRR_RING_Q_UNIT)
+            return false;
+    }
+
+    /* relaxing cap_q when > n - 4 paths are ECN-marked must keep congested paths excluded */
+    swrr_ring_init(&sr, 8u, 0ULL);
+    uint32_t pin_ecn = 0u;
+    (void)swrr_ring_update(&sr, 0x7Fu, 0u, &pin_ecn, 0u, false);
+    if (pin_ecn != 0u || sr.w[7] != 72u || sr.q_w[7] != 72u * SWRR_RING_Q_UNIT)
+        return false;
+    for (uint32_t i = 0u; i < 7u; i++) {
+        if (sr.w[i] != 8u || sr.q_w[i] != 8u * SWRR_RING_Q_UNIT)
+            return false;
+    }
+    for (int round = 0; round < 3; round++)
+        (void)swrr_ring_update(&sr, 0x7Fu, 0u, &pin_ecn, 0u, false);
+    if (sr.w[7] != 121u)
+        return false;
+    for (uint32_t i = 0u; i < 7u; i++) {
+        if (sr.w[i] != 1u || sr.q_w[i] != SWRR_RING_Q_UNIT)
+            return false;
+    }
+    /* clean ACK recovery must step congested paths by 1 slot without dumping cap_q excess onto them */
+    (void)swrr_ring_update(&sr, 0u, 0u, &pin_ecn, 0u, true);
+    if (sr.w[7] != 114u)
+        return false;
+    for (uint32_t i = 0u; i < 7u; i++) {
+        if (sr.w[i] != 2u || sr.q_w[i] != 2u * SWRR_RING_Q_UNIT)
+            return false;
+    }
+
+    /* stale loss pins must clear when water-filling lifts a cleanly probed port >= target_q */
+    swrr_ring_init(&sr, 4u, 0ULL);
+    uint32_t stale_pin = 0u;
+    (void)swrr_ring_update(&sr, 0u, 0x1u, &stale_pin, 0u, false);
+    if (stale_pin != 0x1u)
+        return false;
+    (void)swrr_ring_update(&sr, 0u, 0xEu, &stale_pin, 0x1u, false);
+    if (stale_pin != 0xEu || sr.w[0] != 61u)
+        return false;
+    /* once ports 1..3 recover, ECN on port 0 must recover via normal unprobed clean ACKs */
+    for (int step = 0; step < 16; step++)
+        (void)swrr_ring_update(&sr, 0u, 0u, &stale_pin, 0xEu, true);
+    if (stale_pin != 0u)
+        return false;
+    (void)swrr_ring_update(&sr, 0x1u, 0u, &stale_pin, 0u, false);
+    for (int step = 0; step < 16; step++)
+        nonunif = swrr_ring_update(&sr, 0u, 0u, &stale_pin, 0u, true);
+    return (!nonunif && stale_pin == 0u && sr.w[0] == 16u);
 }
 
 static bool test_ifname_filter_syntax(void)

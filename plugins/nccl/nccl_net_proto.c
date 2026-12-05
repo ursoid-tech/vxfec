@@ -502,9 +502,11 @@ void vxf_init_send_comm_pacer(vxfec_send_comm_t *sc, uint64_t now_ns)
         sc->pacer.min_rtt_ns = sc->hs_rtt_ns;
         sc->pacer.min_rtt_stamp_ns = now_ns;
     }
-    for (uint32_t i = 0; i < VXFEC_MAX_PORTS; i++)
-        sc->port_weights[i] = VXFEC_PORT_WEIGHT_MAX;
+    uint64_t spray_seed = sc->hello.conn_id ^ ((uint64_t)sc->cookie << 32u) ^ (uintptr_t)sc;
+    swrr_ring_init(&sc->swrr_ring, sc->num_ports, spray_seed);
     sc->loss_evicted_mask = 0u;
+    sc->tail_port_cursor = 0u;
+    sc->abort_port_cursor = 0u;
     sc->has_nonuniform_weights = false;
     sc->cfg_epoch = vxf_sim_epoch();
 }
@@ -916,10 +918,40 @@ static void tx_send_udp_hdr_port(vxfec_send_comm_t *comm, uint32_t p, const void
     (void)sendmsg(comm->fds[p], &msg, MSG_DONTWAIT);
 }
 
+/* select healthy port for untracked PKT_TAIL without consuming swrr_ring data probes */
+static uint32_t tx_pick_tail_port(vxfec_send_comm_t *comm)
+{
+    const uint32_t n = comm->num_ports;
+    if (n <= 1u)
+        return 0u;
+    const uint32_t start = comm->tail_port_cursor % n;
+    if (!comm->has_nonuniform_weights && comm->loss_evicted_mask == 0u) {
+        comm->tail_port_cursor = (start + 1u < n) ? (start + 1u) : 0u;
+        return comm->swrr_ring.perm[start];
+    }
+    const uint16_t unif_w = (uint16_t)(comm->swrr_ring.m / n);
+    uint32_t fallback_slot = start;
+    bool have_non_evicted = false;
+    for (uint32_t k = 0u; k < n; k++) {
+        uint32_t slot = (start + k) % n;
+        uint32_t p = comm->swrr_ring.perm[slot];
+        bool evicted = (p < 32u) && (((comm->loss_evicted_mask >> p) & 1u) != 0u);
+        if (!evicted && comm->swrr_ring.w[p] >= unif_w) {
+            comm->tail_port_cursor = (slot + 1u < n) ? (slot + 1u) : 0u;
+            return p;
+        }
+        if (!evicted && !have_non_evicted) {
+            fallback_slot = slot;
+            have_non_evicted = true;
+        }
+    }
+    comm->tail_port_cursor = (fallback_slot + 1u < n) ? (fallback_slot + 1u) : 0u;
+    return comm->swrr_ring.perm[fallback_slot];
+}
+
 static void tx_send_pkt_single(vxfec_send_comm_t *comm, const void *hdr, size_t hdr_len, const void *payload, size_t pay_len)
 {
-    const int32_t *w = comm->has_nonuniform_weights ? comm->port_weights : NULL;
-    uint32_t p = swrr_next(comm->swrr_cur, w, comm->num_ports);
+    uint32_t p = tx_pick_tail_port(comm);
     if (comm->ibv_ep && !comm->ibv_failed && pay_len == 0u) {
         (void)vxfec_ibv_ep_send_pkt(comm->ibv_ep, p, hdr, (uint32_t)hdr_len, NULL, 0u, 0u);
         return;
@@ -1146,7 +1178,6 @@ static bool tx_spray_sys_range(vxfec_tx_slot_t *req, uint32_t base_esi, const ui
 {
     vxfec_send_comm_t *comm = req->comm;
     bool reorder = vxf_sim_reorder_enabled();
-    const int32_t *w = comm->has_nonuniform_weights ? comm->port_weights : NULL;
     uint16_t srtt_us = tx_srtt_us(comm);
     const bool has_ext = (req->num_gens > 1u);
     const uint8_t base_flags =
@@ -1197,7 +1228,7 @@ static bool tx_spray_sys_range(vxfec_tx_slot_t *req, uint32_t base_esi, const ui
         for (uint32_t b = 0; b < batch; b++) {
             uint32_t pos = idx + (reorder ? order[b] : b);
             uint32_t e = esis ? esis[pos] : base_esi + pos;
-            uint32_t p = swrr_next(comm->swrr_cur, w, comm->num_ports);
+            uint32_t p = swrr_ring_next(&comm->swrr_ring);
             if (vxf_sim_should_drop_port_data(p)) {
                 req->ack_probe_tx_ns = 0u;
                 continue;
@@ -1478,7 +1509,6 @@ static bool tx_spray_repair_batch(vxfec_tx_slot_t *req, uint8_t flags, const uin
                                   uint64_t now_ns)
 {
     vxfec_send_comm_t *comm = req->comm;
-    const int32_t *w = comm->has_nonuniform_weights ? comm->port_weights : NULL;
     uint16_t srtt_us = tx_srtt_us(comm);
     const bool has_ext = (req->num_gens > 1u);
     const uint8_t base_flags = flags | (req->use_rdma_write ? WIRE_FLAG_RDMA_VRAM : 0u) | (has_ext ? WIRE_FLAG_GEN_EXT : 0u);
@@ -1529,7 +1559,7 @@ static bool tx_spray_repair_batch(vxfec_tx_slot_t *req, uint8_t flags, const uin
         }
 
         for (uint32_t b = 0; b < batch; b++) {
-            uint32_t p = swrr_next(comm->swrr_cur, w, comm->num_ports);
+            uint32_t p = swrr_ring_next(&comm->swrr_ring);
             if (vxf_sim_should_drop_port_data(p)) {
                 req->ack_probe_tx_ns = 0u;
                 continue;
@@ -1976,7 +2006,7 @@ static bool tx_emit_abort_pkt(vxfec_send_comm_t *comm, uint32_t msg_seq, uint32_
     };
     bool peer_alive = true;
     for (int c = 0; c < copies; c++) {
-        uint32_t p = swrr_next(comm->swrr_cur, NULL, comm->num_ports);
+        uint32_t p = (comm->num_ports > 1u) ? comm->swrr_ring.perm[comm->abort_port_cursor++ % comm->num_ports] : 0u;
         if (comm->ibv_ep && !comm->ibv_failed)
             (void)vxfec_ibv_ep_send_pkt(comm->ibv_ep, p, &ehdr, (uint32_t)sizeof(ehdr), NULL, 0u, 0u);
         tx_send_udp_hdr_port(comm, p, &ehdr, sizeof(ehdr));
@@ -2199,7 +2229,7 @@ static void rx_send_ctrl(vxfec_recv_comm_t *comm, const vxfec_ctrl_pkt_t *ctrl, 
     }
 
     for (int c = 0; c < copies; c++) {
-        uint32_t p = swrr_next(comm->swrr_cur, NULL, comm->num_ports);
+        uint32_t p = swrr_ring_next(&comm->swrr_ring);
         if (comm->fds[p] < 0)
             continue;
         msg.msg_name = &comm->peer_data[p];
@@ -5171,34 +5201,6 @@ static bool tx_drain_paced(vxfec_send_comm_t *comm, uint64_t now_ns)
     return did_work;
 }
 
-static void tx_normalize_port_weights(vxfec_send_comm_t *comm, uint32_t pinned_floor_mask)
-{
-    int32_t peak = 0;
-    for (uint32_t p = 0; p < comm->num_ports && p < VXFEC_MAX_PORTS; p++) {
-        if (comm->port_weights[p] > peak)
-            peak = comm->port_weights[p];
-    }
-    if (peak > 0 && peak < VXFEC_PORT_WEIGHT_MAX) {
-        int32_t mult = VXFEC_PORT_WEIGHT_MAX / peak;
-        if (mult > 1) {
-            for (uint32_t p = 0; p < comm->num_ports && p < VXFEC_MAX_PORTS; p++) {
-                if (((pinned_floor_mask >> p) & 1u) != 0u)
-                    continue;
-                int32_t nw = comm->port_weights[p] * mult;
-                comm->port_weights[p] = (nw <= VXFEC_PORT_WEIGHT_MAX) ? nw : VXFEC_PORT_WEIGHT_MAX;
-            }
-        }
-    }
-    bool nonuniform = false;
-    for (uint32_t p = 0; p < comm->num_ports && p < VXFEC_MAX_PORTS; p++) {
-        if (comm->port_weights[p] != VXFEC_PORT_WEIGHT_MAX) {
-            nonuniform = true;
-            break;
-        }
-    }
-    comm->has_nonuniform_weights = nonuniform;
-}
-
 static void tx_update_ecn_port_weights(vxfec_tx_slot_t *req, uint32_t reported_mask, uint32_t delta_ce)
 {
     vxfec_send_comm_t *comm = req->comm;
@@ -5212,24 +5214,12 @@ static void tx_update_ecn_port_weights(vxfec_tx_slot_t *req, uint32_t reported_m
             hot_ports = reported_mask;
         if (hot_ports == 0u)
             return;
-        for (uint32_t p = 0; p < comm->num_ports && p < VXFEC_MAX_PORTS; p++) {
-            if (((hot_ports >> p) & 1u) != 0u)
-                comm->port_weights[p] = (comm->port_weights[p] > 2) ? (comm->port_weights[p] / 2) : 1;
-        }
-        tx_normalize_port_weights(comm, hot_ports | comm->loss_evicted_mask);
+        comm->has_nonuniform_weights = swrr_ring_update(&comm->swrr_ring, hot_ports, 0u, &comm->loss_evicted_mask, 0u, false);
         return;
     }
     if (!comm->has_nonuniform_weights)
         return;
-    bool nonuniform = false;
-    for (uint32_t p = 0; p < comm->num_ports && p < VXFEC_MAX_PORTS; p++) {
-        bool loss_pinned = (((comm->loss_evicted_mask >> p) & 1u) != 0u);
-        if (!loss_pinned && comm->port_weights[p] < VXFEC_PORT_WEIGHT_MAX)
-            comm->port_weights[p]++;
-        if (comm->port_weights[p] != VXFEC_PORT_WEIGHT_MAX)
-            nonuniform = true;
-    }
-    comm->has_nonuniform_weights = nonuniform;
+    comm->has_nonuniform_weights = swrr_ring_update(&comm->swrr_ring, 0u, 0u, &comm->loss_evicted_mask, 0u, true);
 }
 
 /* unified ECN + per-port/per-QP tail-drop loss attribution for RoCEv2 UC and multi-port Clos UDP */
@@ -5260,7 +5250,19 @@ static void tx_update_port_feedback(vxfec_tx_slot_t *req, uint32_t reported_mask
     }
 
     uint32_t loss_hot = 0u;
-    if (has_loss && ctrl_pay != NULL && num_buckets > 1u) {
+    uint32_t clean_probed_mask = 0u;
+    if (!has_loss) {
+        uint32_t newly_probed_mask = 0u;
+        for (uint32_t q = 0; q < num_buckets; q++) {
+            uint16_t sent_q = req->tx_qp_pkts[q];
+            if (sent_q > req->win_qp_probed[q] && req->win_qp_lost[q] == 0u) {
+                req->win_qp_probed[q] = sent_q;
+                for (uint32_t p = q; p < comm->num_ports && p < 32u; p += num_buckets)
+                    newly_probed_mask |= (1u << p);
+            }
+        }
+        clean_probed_mask = newly_probed_mask & ~(req->win_ecn_port_mask | reported_mask);
+    } else if (ctrl_pay != NULL && num_buckets > 1u) {
         size_t need_bytes =
             (comm->ibv_ep != NULL && !comm->ibv_failed) ? (sizeof(uint16_t) * VXFEC_IBV_MAX_QPS) : (sizeof(uint16_t) * num_buckets);
         if (pay_len >= need_bytes) {
@@ -5268,15 +5270,22 @@ static void tx_update_port_feedback(vxfec_tx_slot_t *req, uint32_t reported_mask
             memcpy(rx_cnts, ctrl_pay, (size_t)num_buckets * sizeof(uint16_t));
 
             uint32_t cand_loss = 0u;
+            uint32_t loss_free_mask = 0u;
             for (uint32_t q = 0; q < num_buckets; q++) {
                 uint16_t sent_q = req->tx_qp_pkts[q];
                 uint16_t lost_q = (sent_q > rx_cnts[q]) ? (uint16_t)(sent_q - rx_cnts[q]) : 0u;
+                if (sent_q > req->win_qp_probed[q] && lost_q == 0u && req->win_qp_lost[q] == 0u) {
+                    req->win_qp_probed[q] = sent_q;
+                    for (uint32_t p = q; p < comm->num_ports && p < 32u; p += num_buckets)
+                        loss_free_mask |= (1u << p);
+                }
                 if (lost_q > req->win_qp_lost[q] && (uint16_t)(lost_q - req->win_qp_lost[q]) >= min_loss_delta) {
                     req->win_qp_lost[q] = lost_q;
                     for (uint32_t p = q; p < comm->num_ports && p < 32u; p += num_buckets)
                         cand_loss |= (1u << p);
                 }
             }
+            clean_probed_mask = loss_free_mask & ~(req->win_ecn_port_mask | reported_mask);
             if (cand_loss != 0u && cand_loss != active_mask) {
                 loss_hot = cand_loss;
                 if (delta_ce == 0u)
@@ -5287,36 +5296,22 @@ static void tx_update_port_feedback(vxfec_tx_slot_t *req, uint32_t reported_mask
 
     uint32_t hot_ports = ecn_hot | loss_hot;
     if (delta_ce > 0u || has_loss) {
-        if (hot_ports == 0u)
+        if (hot_ports == 0u) {
+            if (comm->has_nonuniform_weights && (clean_probed_mask & comm->loss_evicted_mask) != 0u) {
+                comm->has_nonuniform_weights =
+                    swrr_ring_update(&comm->swrr_ring, 0u, 0u, &comm->loss_evicted_mask, clean_probed_mask, false);
+            }
             return;
-        comm->loss_evicted_mask |= loss_hot;
-        for (uint32_t p = 0; p < comm->num_ports && p < VXFEC_MAX_PORTS; p++) {
-            if (((loss_hot >> p) & 1u) != 0u)
-                comm->port_weights[p] = 1;
-            else if (((ecn_hot >> p) & 1u) != 0u)
-                comm->port_weights[p] = (comm->port_weights[p] > 2) ? (comm->port_weights[p] / 2) : 1;
         }
-        tx_normalize_port_weights(comm, hot_ports | comm->loss_evicted_mask);
+        comm->has_nonuniform_weights =
+            swrr_ring_update(&comm->swrr_ring, ecn_hot, loss_hot, &comm->loss_evicted_mask, clean_probed_mask, false);
         return;
     }
 
     if (!comm->has_nonuniform_weights)
         return;
 
-    /* loss-evicted ports only step up when a probe packet actually traversed them cleanly; ECN-only ports step up normally */
-    bool nonuniform = false;
-    for (uint32_t p = 0; p < comm->num_ports && p < VXFEC_MAX_PORTS; p++) {
-        bool loss_pinned = (((comm->loss_evicted_mask >> p) & 1u) != 0u);
-        bool probed = (((active_mask >> p) & 1u) != 0u);
-        if (comm->port_weights[p] < VXFEC_PORT_WEIGHT_MAX && (!loss_pinned || probed)) {
-            comm->port_weights[p]++;
-            if (comm->port_weights[p] >= VXFEC_PORT_WEIGHT_MAX)
-                comm->loss_evicted_mask &= ~(1u << p);
-        }
-        if (comm->port_weights[p] != VXFEC_PORT_WEIGHT_MAX)
-            nonuniform = true;
-    }
-    comm->has_nonuniform_weights = nonuniform;
+    comm->has_nonuniform_weights = swrr_ring_update(&comm->swrr_ring, 0u, 0u, &comm->loss_evicted_mask, clean_probed_mask, true);
 }
 
 /* seed retry RTT from first cold-flight feedback while leaving congestion control to probe/DONE samples */
@@ -5353,13 +5348,13 @@ static bool tx_sack_subset_in_queue(const uint32_t *esis, uint32_t valid, const 
     return true;
 }
 
-static void tx_queue_sack(vxfec_tx_slot_t *req, uint32_t count, const uint8_t *payload, size_t len, uint64_t now_ns)
+static bool tx_queue_sack(vxfec_tx_slot_t *req, uint32_t count, const uint8_t *payload, size_t len, uint64_t now_ns)
 {
     uint32_t esis[VXFEC_SACK_MAX];
     if (count > VXFEC_SACK_MAX)
         count = VXFEC_SACK_MAX;
     if (len < count * sizeof(*esis))
-        return;
+        return false;
     memcpy(esis, payload, count * sizeof(*esis));
     uint32_t valid = 0u;
     for (uint32_t i = 0; i < count; i++) {
@@ -5367,14 +5362,14 @@ static void tx_queue_sack(vxfec_tx_slot_t *req, uint32_t count, const uint8_t *p
             esis[valid++] = esis[i];
     }
     if (!valid)
-        return;
+        return false;
     if (!req->sack_queue) {
         req->sack_queue = malloc(sizeof(esis));
         if (!req->sack_queue)
-            return;
+            return false;
     } else if (tx_sack_subset_in_queue(esis, valid, req->sack_queue, req->sack_head + req->sack_cnt) &&
                tx_recovery_in_flight(req->comm, req->sack_cnt, req->last_sack_tx_ns, now_ns)) {
-        return;
+        return false;
     }
     tx_bootstrap_srtt(req, now_ns);
     req->ack_probe_tx_ns = 0u;
@@ -5384,6 +5379,7 @@ static void tx_queue_sack(vxfec_tx_slot_t *req, uint32_t count, const uint8_t *p
     req->sack_cnt = valid;
     req->need_recovery_tail = true;
     req->retx_or_ir_sent = true;
+    return true;
 }
 
 static void tx_quiesce_broken_ibv(vxfec_send_comm_t *comm)
@@ -5625,7 +5621,7 @@ bool vxf_progress_send_comm(vxfec_send_comm_t *comm)
                 /* once SWRR has deflected off hot ports, <= 3.1% marks from weight=1 probes pin the hot port without throttling
                  * clean spines */
                 uint32_t pacer_ce = (comm->has_nonuniform_weights && newly_rx >= 32u && delta_ce * 32u <= newly_rx) ? 0u : delta_ce;
-                if (harq_pacer_on_ack(&comm->pacer, acked_b, rtt_ns, newly_rx, pacer_ce))
+                if (harq_pacer_on_ack_at(&comm->pacer, acked_b, rtt_ns, newly_rx, pacer_ce, now_ns))
                     atomic_fetch_add_explicit(&vxf_st_tx_cnp_events, 1, memory_order_relaxed);
                 tx_bootstrap_srtt(req, now_ns);
                 tx_update_ecn_port_weights(req, ctrl.ecn_port_mask, delta_ce);
@@ -5646,7 +5642,7 @@ bool vxf_progress_send_comm(vxfec_send_comm_t *comm)
             uint32_t pacer_ce = (comm->has_nonuniform_weights && delta_rx >= 32u && delta_ce * 32u <= delta_rx) ? 0u : delta_ce;
             uint64_t rem_acked_b = (req->total_bytes > req->win_acked_bytes) ? (req->total_bytes - req->win_acked_bytes) : 0u;
             if (rem_acked_b > 0u || pacer_ce > 0u || rtt_ns > 0u || req->win_rx_pkts == 0u) {
-                if (harq_pacer_on_ack(&comm->pacer, rem_acked_b, rtt_ns, delta_rx ? delta_rx : 1u, pacer_ce))
+                if (harq_pacer_on_ack_at(&comm->pacer, rem_acked_b, rtt_ns, delta_rx ? delta_rx : 1u, pacer_ce, now_ns))
                     atomic_fetch_add_explicit(&vxf_st_tx_cnp_events, 1, memory_order_relaxed);
             }
             uint32_t sum_tx_pkts = 0u;
@@ -5692,22 +5688,24 @@ bool vxf_progress_send_comm(vxfec_send_comm_t *comm)
             size_t sack_b = (size_t)(ctrl.sack_cnt > VXFEC_SACK_MAX ? VXFEC_SACK_MAX : ctrl.sack_cnt) * sizeof(uint32_t);
             const uint8_t *port_pay = (pay_len > sack_b) ? (ctrl_buf + sizeof(ctrl) + sack_b) : NULL;
             size_t port_pay_len = (pay_len > sack_b) ? (pay_len - sack_b) : 0u;
-            tx_update_port_feedback(req, ctrl.ecn_port_mask, delta_ce, port_pay, port_pay_len, true, 1u);
-            tx_queue_sack(req, ctrl.sack_cnt, ctrl_buf + sizeof(ctrl), pay_len, now_ns);
+            if (tx_queue_sack(req, ctrl.sack_cnt, ctrl_buf + sizeof(ctrl), pay_len, now_ns))
+                tx_update_port_feedback(req, ctrl.ecn_port_mask, delta_ce, port_pay, port_pay_len, true, 1u);
+            else if (delta_ce > 0u)
+                tx_update_ecn_port_weights(req, ctrl.ecn_port_mask, delta_ce);
         } else if (ctrl.pkt_type == PKT_HARQ_IR) {
             if (!req->initial_tail_sent)
                 continue;
             uint32_t delta_ce = (ctrl.ecn_ce_pkts > req->win_ecn_ce) ? (ctrl.ecn_ce_pkts - req->win_ecn_ce) : 0u;
             req->win_ecn_ce += delta_ce;
             size_t pay_len = (size_t)n - sizeof(ctrl);
-            tx_update_port_feedback(req, ctrl.ecn_port_mask, delta_ce, (pay_len > 0u) ? (ctrl_buf + sizeof(ctrl)) : NULL, pay_len,
-                                    true, 1u);
             uint32_t count = ctrl.ir_count ? ctrl.ir_count : 1u;
             uint8_t codec_flag = ctrl.flags & WIRE_CODEC_MASK;
             bool is_dup = ctrl.esi == req->last_ir_ctrl_esi && count <= req->last_ir_ctrl_cnt &&
                           codec_flag == req->last_ir_ctrl_codec &&
                           tx_recovery_in_flight(comm, req->ir_rem, req->last_ir_tx_ns, now_ns);
             if (!is_dup) {
+                tx_update_port_feedback(req, ctrl.ecn_port_mask, delta_ce, (pay_len > 0u) ? (ctrl_buf + sizeof(ctrl)) : NULL,
+                                        pay_len, true, 1u);
                 tx_bootstrap_srtt(req, now_ns);
                 uint32_t start = (ctrl.esi >= req->next_rep_esi) ? ctrl.esi : req->next_rep_esi;
                 uint32_t proactive_end = req->K + req->proactive_target;
@@ -5732,6 +5730,8 @@ bool vxf_progress_send_comm(vxfec_send_comm_t *comm)
                 req->last_ir_ctrl_codec = codec_flag;
                 req->need_recovery_tail = true;
                 req->retx_or_ir_sent = true;
+            } else if (delta_ce > 0u) {
+                tx_update_ecn_port_weights(req, ctrl.ecn_port_mask, delta_ce);
             }
         } else if (ctrl.pkt_type == PKT_GBN_NACK) {
             if (!req->initial_tail_sent)

@@ -93,6 +93,151 @@ static bool check_rep_slot_quarantine(void)
     return ok;
 }
 
+static bool open_loopback_udp_pair(int tx_fds[4], int rx_fds[4], struct sockaddr_in peer_addrs[4])
+{
+    for (int i = 0; i < 4; i++) {
+        tx_fds[i] = -1;
+        rx_fds[i] = -1;
+    }
+    for (int i = 0; i < 4; i++) {
+        rx_fds[i] = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        tx_fds[i] = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (rx_fds[i] < 0 || tx_fds[i] < 0)
+            return false;
+        struct sockaddr_in bind_addr = {
+            .sin_family = AF_INET,
+            .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+            .sin_port = 0,
+        };
+        socklen_t slen = sizeof(bind_addr);
+        if (bind(rx_fds[i], (const struct sockaddr *)&bind_addr, sizeof(bind_addr)) != 0 ||
+            getsockname(rx_fds[i], (struct sockaddr *)&peer_addrs[i], &slen) != 0)
+            return false;
+    }
+    return true;
+}
+
+static void close_loopback_udp_pair(int tx_fds[4], int rx_fds[4])
+{
+    for (int i = 0; i < 4; i++) {
+        if (tx_fds[i] >= 0)
+            close(tx_fds[i]);
+        if (rx_fds[i] >= 0)
+            close(rx_fds[i]);
+    }
+}
+
+static uint32_t drain_fd_pkts(int fd)
+{
+    uint32_t cnt = 0u;
+    uint8_t buf[256];
+    while (recv(fd, buf, sizeof(buf), MSG_DONTWAIT) >= 0)
+        cnt++;
+    return cnt;
+}
+
+/* verify uniform abort rotation, probe-preserving PKT_TAIL selection, and single-credit probes */
+static bool check_swrr_proto_invariants(void)
+{
+    vxfec_send_comm_t *comm = calloc(1, sizeof(*comm));
+    if (!comm)
+        return false;
+    int tx_fds[4], rx_fds[4];
+    bool ok = open_loopback_udp_pair(tx_fds, rx_fds, comm->peer_data);
+    if (!ok) {
+        close_loopback_udp_pair(tx_fds, rx_fds);
+        free(comm);
+        return false;
+    }
+
+    comm->ctrl_fd = -1;
+    comm->num_ports = 4u;
+    comm->cookie = 0x11223344u;
+    for (int i = 0; i < 4; i++)
+        comm->fds[i] = tx_fds[i];
+    swrr_ring_init(&comm->swrr_ring, 4u, 0xA5A5A5A55A5A5A5AULL);
+
+    /* skew weights heavily (ports 0..2 at w=1, port 3 at w=61) and check uniform PKT_ERR rotation */
+    comm->has_nonuniform_weights = swrr_ring_update(&comm->swrr_ring, 0u, 0x7u, &comm->loss_evicted_mask, 0u, false);
+    uint32_t saved_cursor = comm->swrr_ring.cursor;
+    (void)tx_emit_abort_pkt(comm, 10u, 20u, 3u, 2);
+    uint32_t init_ports_hit = 0u;
+    uint32_t tot_abort_rx[4] = {0};
+    for (int i = 0; i < 4; i++) {
+        uint32_t got = drain_fd_pkts(rx_fds[i]);
+        if (got > 0u)
+            init_ports_hit++;
+        tot_abort_rx[i] += got;
+    }
+    for (int r = 0; r < 6; r++)
+        (void)tx_emit_abort_pkt(comm, 10u, 20u, 3u, 1);
+    for (int i = 0; i < 4; i++)
+        tot_abort_rx[i] += drain_fd_pkts(rx_fds[i]);
+    ok = (init_ports_hit == 2u) && (comm->swrr_ring.cursor == saved_cursor) && (tot_abort_rx[0] == 2u) && (tot_abort_rx[1] == 2u) &&
+         (tot_abort_rx[2] == 2u) && (tot_abort_rx[3] == 2u);
+
+    /* K = m - 1 data draws + 1 PKT_TAIL per generation must not phase-lock or starve port 0 probes */
+    swrr_ring_init(&comm->swrr_ring, 4u, 0ULL);
+    comm->loss_evicted_mask = 0u;
+    comm->has_nonuniform_weights = swrr_ring_update(&comm->swrr_ring, 0u, 0x1u, &comm->loss_evicted_mask, 0u, false);
+    vxfec_wire_hdr_t thdr = {.magic = VXFEC_NET_MAGIC, .cookie = comm->cookie, .pkt_type = PKT_TAIL};
+    uint32_t data_probes_p0 = 0u;
+    for (uint32_t gen = 0u; gen < 64u; gen++) {
+        for (uint32_t s = 0u; s < 63u; s++) {
+            if (swrr_ring_next(&comm->swrr_ring) == 0u)
+                data_probes_p0++;
+        }
+        tx_send_pkt_single(comm, &thdr, sizeof(thdr), NULL, 0u);
+    }
+    uint32_t tail_rx[4];
+    for (int i = 0; i < 4; i++)
+        tail_rx[i] = drain_fd_pkts(rx_fds[i]);
+    ok = ok && (tail_rx[0] == 0u) && (tail_rx[1] >= 21u) && (tail_rx[2] >= 21u) && (tail_rx[3] >= 21u) && (data_probes_p0 >= 62u);
+
+    /* PKT_TAIL must rotate evenly across eligible ports following a contiguous evicted run */
+    swrr_ring_init(&comm->swrr_ring, 4u, 0ULL);
+    comm->loss_evicted_mask = 0u;
+    comm->tail_port_cursor = 0u;
+    comm->has_nonuniform_weights = swrr_ring_update(&comm->swrr_ring, 0u, 0x3u, &comm->loss_evicted_mask, 0u, false);
+    for (uint32_t t = 0u; t < 16u; t++)
+        tx_send_pkt_single(comm, &thdr, sizeof(thdr), NULL, 0u);
+    for (int i = 0; i < 4; i++)
+        tail_rx[i] = drain_fd_pkts(rx_fds[i]);
+    ok = ok && (tail_rx[0] == 0u) && (tail_rx[1] == 0u) && (tail_rx[2] == 8u) && (tail_rx[3] == 8u);
+
+    /* a single probe packet on port 0 must only be credited once across SACK/HARQ_IR/DONE */
+    swrr_ring_init(&comm->swrr_ring, 4u, 0ULL);
+    comm->loss_evicted_mask = 0u;
+    comm->has_nonuniform_weights = swrr_ring_update(&comm->swrr_ring, 0u, 0x1u, &comm->loss_evicted_mask, 0u, false);
+    vxfec_tx_slot_t *req = &comm->tx_pool[0];
+    memset(req, 0, sizeof(*req));
+    req->comm = comm;
+    req->tx_qp_pkts[0] = 1u;
+    req->tx_qp_pkts[1] = 20u;
+    req->tx_qp_pkts[2] = 20u;
+    req->tx_qp_pkts[3] = 20u;
+    uint16_t rx_round1[4] = {1u, 18u, 20u, 20u};
+    tx_update_port_feedback(req, 0u, 0u, (const uint8_t *)rx_round1, sizeof(rx_round1), true, 1u);
+    ok = ok && (comm->swrr_ring.w[0] == 2u);
+
+    /* round 2 loss on port 2 with no new probe sent on port 0 must not re-credit port 0 */
+    uint16_t rx_round2[4] = {1u, 18u, 19u, 20u};
+    tx_update_port_feedback(req, 0u, 0u, (const uint8_t *)rx_round2, sizeof(rx_round2), true, 1u);
+    /* final PKT_DONE with any_pkt_lost=true and same sent_0=1 must also not re-credit port 0 */
+    tx_update_port_feedback(req, 0u, 0u, (const uint8_t *)rx_round2, sizeof(rx_round2), true, 1u);
+    ok = ok && (comm->swrr_ring.w[0] == 2u);
+
+    /* sending and delivering a genuine second probe on port 0 advances w[0] to 3 */
+    req->tx_qp_pkts[0] = 2u;
+    uint16_t rx_round3[4] = {2u, 18u, 19u, 20u};
+    tx_update_port_feedback(req, 0u, 0u, (const uint8_t *)rx_round3, sizeof(rx_round3), true, 1u);
+    ok = ok && (comm->swrr_ring.w[0] == 3u);
+
+    close_loopback_udp_pair(tx_fds, rx_fds);
+    free(comm);
+    return ok;
+}
+
 int main(void)
 {
     if (!check_legacy_sliced_generation(8191u) || !check_legacy_sliced_generation(8192u) ||
@@ -118,5 +263,10 @@ int main(void)
         return 1;
     }
     puts("PASS: released direct repair slots respect quarantine before reuse");
+    if (!check_swrr_proto_invariants()) {
+        fputs("FAIL: SWRR abort rotation, PKT_TAIL probe isolation, or single-credit probe watermarking failed\n", stderr);
+        return 1;
+    }
+    puts("PASS: SWRR abort rotation, PKT_TAIL probe isolation, and single-credit probe watermarking");
     return 0;
 }

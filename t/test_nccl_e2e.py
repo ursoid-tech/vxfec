@@ -117,6 +117,10 @@ def main():
         for library in ("libcudart.so.13", "libamdhip64.so.7", "librccl.so.1"):
             (directory / library).symlink_to(standin.name)
         env = dict(os.environ, LD_LIBRARY_PATH=work, VXFEC_NCCL_SO_PATH=str(standin), NCCL_PROTO="LL128")
+        for vis, expected in (("3", "3"), ("1", "1"), ("0", "0"), ("-1", "0")):
+            res = subprocess.run([DEMO, "--print-gpu-count"], env=env | {"TEST_VISIBLE_GPUS": vis},
+                                 capture_output=True, text=True, check=True)
+            assert res.stdout.strip() == expected, (vis, res.stdout)
         for model in ("b200", "h200"):
             profile = f"--{model}-four-case"
             check(directory, env, f"{model} rejects training", [profile, "--train-step", "--nranks", "2", "--seed", "101", *GDR],

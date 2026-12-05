@@ -632,6 +632,7 @@ static vxfec_recv_comm_t *alloc_recv_comm_for_hello(const vxfec_listen_comm_t *l
         rc->msg_seq_hash[i] = -1;
     rc->num_ports = lc->num_ports;
     rc->cookie = lc->cookie;
+    swrr_ring_init(&rc->swrr_ring, rc->num_ports, hello->conn_id ^ ((uint64_t)rc->cookie << 32u) ^ (uintptr_t)rc);
 
     rc->ctrl_fd = open_nonblock_udp(lc->ip_be, &rc->ctrl_port_be);
     if (rc->ctrl_fd < 0) {
@@ -1225,6 +1226,7 @@ static vxfec_send_comm_t *alloc_send_comm_for_handle(int dev, const vxfec_net_ha
 
     sc->num_ports = h->num_ports;
     sc->cookie = h->cookie;
+    sc->hello.conn_id = vxf_next_unique_u64();
     sc->next_msg_seq = 1u;
     sc->slice_min_bytes = vxf_parse_slice_min_env(atomic_load_explicit(&vxf_cfg_slice_min_bytes, memory_order_relaxed));
     vxf_init_send_comm_pacer(sc, mono_ns());
@@ -1250,7 +1252,6 @@ static vxfec_send_comm_t *alloc_send_comm_for_handle(int dev, const vxfec_net_ha
     sc->hello.features = VXFEC_LOCAL_FEATURES;
     sc->hello.num_ports = h->num_ports;
     sc->hello.cookie = h->cookie;
-    sc->hello.conn_id = vxf_next_unique_u64();
 
     if (h->is_ibv) {
         uint32_t dev_mtu = 1500u;

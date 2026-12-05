@@ -47,7 +47,6 @@
 #define IPTOS_ECN_CE 0x03u
 #endif
 
-#define VXFEC_PORT_WEIGHT_MAX 16
 #define VXFEC_CTRL_CMSG_BYTES 32u
 
 #define VXFEC_NET_MAGIC 0x56584638u /* "VXF8" */
@@ -561,6 +560,7 @@ typedef struct vxfec_tx_req_impl {
     bool need_recovery_tail;
     uint16_t tx_qp_pkts[VXFEC_MAX_PORTS];
     uint16_t win_qp_lost[VXFEC_MAX_PORTS];
+    uint16_t win_qp_probed[VXFEC_MAX_PORTS];
 } vxfec_tx_slot_t;
 
 typedef struct {
@@ -618,9 +618,10 @@ struct vxfec_send_comm {
     struct sockaddr_in peer_data[VXFEC_MAX_PORTS];
     bool ctrl_connected;
     bool data_connected;
-    int32_t swrr_cur[VXFEC_MAX_PORTS];
-    int32_t port_weights[VXFEC_MAX_PORTS];
+    swrr_ring_t swrr_ring;
     uint32_t loss_evicted_mask;
+    uint32_t tail_port_cursor;
+    uint32_t abort_port_cursor;
     bool has_nonuniform_weights;
     uint32_t cookie;
     vxfec_hello_payload_t hello;
@@ -805,7 +806,7 @@ struct vxfec_recv_comm {
     vxfec_ibv_mr_t *ibv_rep_mr;
     atomic_bool ibv_failed;
     struct sockaddr_in peer_data[VXFEC_MAX_PORTS];
-    int32_t swrr_cur[VXFEC_MAX_PORTS];
+    swrr_ring_t swrr_ring;
     uint32_t cookie;
     uint64_t peer_srtt_ns;
     vxfec_accept_node_t *accept_node;

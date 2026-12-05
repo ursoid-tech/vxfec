@@ -20,6 +20,15 @@ static uint32_t paired_iteration;
 static uint64_t paired_seed;
 static const char *codec;
 
+int cudaGetDeviceCount(int *cnt)
+{
+    const char *env_cnt = getenv("TEST_VISIBLE_GPUS");
+    int val = env_cnt ? atoi(env_cnt) : 2;
+    if (val < 0)
+        return 1;
+    *cnt = val;
+    return 0;
+}
 int cudaSetDevice(int index)
 {
     return index < 0;
@@ -58,6 +67,7 @@ int cudaStreamSynchronize(void *p)
     return 0;
 }
 
+extern __typeof__(cudaGetDeviceCount) hipGetDeviceCount __attribute__((alias("cudaGetDeviceCount")));
 extern __typeof__(cudaSetDevice) hipSetDevice __attribute__((alias("cudaSetDevice")));
 extern __typeof__(cudaMalloc) hipMalloc __attribute__((alias("cudaMalloc")));
 extern __typeof__(cudaFree) hipFree __attribute__((alias("cudaFree")));

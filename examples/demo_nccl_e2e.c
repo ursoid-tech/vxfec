@@ -54,6 +54,7 @@ typedef struct {
     bool is_hip;
     void *gpu_dl;
     void *ccl_dl;
+    int (*get_device_count)(int *);
     int (*set_device)(int);
     int (*dev_by_pci)(int *, const char *);
     int (*malloc_dev)(void **, size_t);
@@ -188,6 +189,7 @@ static bool load_gpu_ccl(gpu_ccl_api_t *api, bool cuda_only)
         if (api->ccl_dl) {
             api->backend_name = "ROCm HIP + RCCL";
             api->is_hip = true;
+            api->get_device_count = dlsym(api->gpu_dl, "hipGetDeviceCount");
             api->set_device = dlsym(api->gpu_dl, "hipSetDevice");
             api->dev_by_pci = dlsym(api->gpu_dl, "hipDeviceGetByPCIBusId");
             api->malloc_dev = dlsym(api->gpu_dl, "hipMalloc");
@@ -214,6 +216,7 @@ static bool load_gpu_ccl(gpu_ccl_api_t *api, bool cuda_only)
             if (api->ccl_dl) {
                 api->backend_name = "CUDA + NCCL";
                 api->is_hip = false;
+                api->get_device_count = dlsym(api->gpu_dl, "cudaGetDeviceCount");
                 api->set_device = dlsym(api->gpu_dl, "cudaSetDevice");
                 api->dev_by_pci = dlsym(api->gpu_dl, "cudaDeviceGetByPCIBusId");
                 api->malloc_dev = dlsym(api->gpu_dl, "cudaMalloc");
@@ -889,6 +892,8 @@ int main(int argc, char **argv)
     bool ab_bench = false;
     bool train_step = false;
     bool clos_fabric = false;
+    bool no_sgemm = false;
+    bool print_gpu_count = false;
     bool max_mb_set = false;
     bool nranks_set = false;
     enum demo_profile { PROFILE_STANDARD, PROFILE_B200, PROFILE_H200 } profile_id = PROFILE_STANDARD;
@@ -951,6 +956,10 @@ int main(int argc, char **argv)
             train_step = true;
         else if (strcmp(argv[i], "--clos-fabric") == 0)
             clos_fabric = true;
+        else if (strcmp(argv[i], "--no-sgemm") == 0)
+            no_sgemm = true;
+        else if (strcmp(argv[i], "--print-gpu-count") == 0)
+            print_gpu_count = true;
         else if (strcmp(argv[i], "--b200-four-case") == 0 || strcmp(argv[i], "--h200-four-case") == 0) {
             enum demo_profile requested = strcmp(argv[i], "--h200-four-case") == 0 ? PROFILE_H200 : PROFILE_B200;
             if (profile_id != PROFILE_STANDARD && profile_id != requested) {
@@ -988,6 +997,15 @@ int main(int argc, char **argv)
     }
 
     const bool four_case = profile_id != PROFILE_STANDARD;
+    if (print_gpu_count) {
+        gpu_ccl_api_t api;
+        int cnt = 0;
+        if (load_gpu_ccl(&api, four_case) && api.get_device_count && api.get_device_count(&cnt) == 0 && cnt > 0)
+            printf("%d\n", cnt);
+        else
+            puts("0");
+        return 0;
+    }
     const char *model = profile_id == PROFILE_H200 ? "H200" : "B200";
     const char *four_case_profile = profile_id == PROFILE_H200 ? "h200-four-case" : "b200-four-case";
     if (train_step && four_case) {
@@ -1060,7 +1078,8 @@ int main(int argc, char **argv)
         !parse_rank_map("--ibv-devs", ibv_devs, local_ranks, ibv_map) || !parse_rank_map("--vk-devs", vk_devs, local_ranks, vk_map))
         return 1;
 
-    const bool require_ibv_gdr = !native_ib && enable_gdr && backend && strcmp(backend, "ibv") == 0;
+    const bool require_ibv_backend = !native_ib && backend && strcmp(backend, "ibv") == 0;
+    const bool require_ibv_gdr = enable_gdr && require_ibv_backend;
     const bool check_rails =
         node_launch && nnodes > 1 && local_ranks > 1 && ibv_devs && enable_gdr && (native_ib || (ab_bench && require_ibv_gdr));
     demo_rail_t rails[DEMO_MAX_LOCAL_GPUS] = {0};
@@ -1393,48 +1412,54 @@ int main(int argc, char **argv)
         demo_sgemm_ctx_t sgemm = {0};
         int gemm_n = 1536;
         int gemm_k = 2048;
-        bool gemm_ok = has_p2p && demo_sgemm_init(&api, &sgemm, gemm_n, gemm_k);
+        bool gemm_ok = has_p2p && (no_sgemm || demo_sgemm_init(&api, &sgemm, gemm_n, gemm_k));
         if (!gemm_ok)
             fprintf(stderr, "rank %d: failed to initialize RTC SGEMM or NCCL/RCCL P2P AllToAll symbols\n", cf.rank);
         if (!ctrl_all_ok(&cf, gemm_ok, &devices_ready) || !devices_ready) {
-            demo_sgemm_free(&api, &sgemm);
+            if (!no_sgemm)
+                demo_sgemm_free(&api, &sgemm);
             goto cleanup;
         }
 
-        /* 1) Measure solo GPU SGEMM compute baseline across all active ranks concurrently */
-        for (int w = 0; w < 4; w++) {
-            if (!demo_sgemm_launch(&sgemm) || api.stream_sync(sgemm.comp_stream) != 0) {
-                demo_sgemm_free(&api, &sgemm);
-                goto cleanup;
+        double solo_p50_ms = 0.0;
+        double agg_flops = 0.0;
+        double solo_tflops = 0.0;
+        if (!no_sgemm) {
+            /* measure solo GPU SGEMM compute baseline across all active ranks concurrently */
+            for (int w = 0; w < 4; w++) {
+                if (!demo_sgemm_launch(&sgemm) || api.stream_sync(sgemm.comp_stream) != 0) {
+                    demo_sgemm_free(&api, &sgemm);
+                    goto cleanup;
+                }
             }
-        }
-        if (!ctrl_barrier(&cf)) {
-            demo_sgemm_free(&api, &sgemm);
-            goto cleanup;
-        }
-        int solo_iters = (ab_iters < 30) ? ab_iters : 30;
-        uint64_t solo_my[DEMO_MAX_ITERS] = {0}, solo_max[DEMO_MAX_ITERS] = {0};
-        for (int it = 0; it < solo_iters; it++) {
             if (!ctrl_barrier(&cf)) {
                 demo_sgemm_free(&api, &sgemm);
                 goto cleanup;
             }
-            uint64_t t0 = now_ns();
-            if (!demo_sgemm_launch(&sgemm) || api.stream_sync(sgemm.comp_stream) != 0) {
+            int solo_iters = (ab_iters < 30) ? ab_iters : 30;
+            uint64_t solo_my[DEMO_MAX_ITERS] = {0}, solo_max[DEMO_MAX_ITERS] = {0};
+            for (int it = 0; it < solo_iters; it++) {
+                if (!ctrl_barrier(&cf)) {
+                    demo_sgemm_free(&api, &sgemm);
+                    goto cleanup;
+                }
+                uint64_t t0 = now_ns();
+                if (!demo_sgemm_launch(&sgemm) || api.stream_sync(sgemm.comp_stream) != 0) {
+                    demo_sgemm_free(&api, &sgemm);
+                    goto cleanup;
+                }
+                solo_my[it] = now_ns() - t0;
+            }
+            if (!ctrl_gather_max_lats(&cf, solo_my, solo_max, solo_iters)) {
                 demo_sgemm_free(&api, &sgemm);
                 goto cleanup;
             }
-            solo_my[it] = now_ns() - t0;
+            qsort(solo_max, (size_t)solo_iters, sizeof(uint64_t), cmp_u64_asc);
+            solo_p50_ms = (double)solo_max[solo_iters / 2] / 1e6;
+            double flops_per_rank = 2.0 * (double)gemm_n * (double)gemm_n * (double)gemm_k;
+            agg_flops = flops_per_rank * (double)cf.nranks;
+            solo_tflops = agg_flops / ((solo_p50_ms * 1e6) * 1e3);
         }
-        if (!ctrl_gather_max_lats(&cf, solo_my, solo_max, solo_iters)) {
-            demo_sgemm_free(&api, &sgemm);
-            goto cleanup;
-        }
-        qsort(solo_max, (size_t)solo_iters, sizeof(uint64_t), cmp_u64_asc);
-        double solo_p50_ms = (double)solo_max[solo_iters / 2] / 1e6;
-        double flops_per_rank = 2.0 * (double)gemm_n * (double)gemm_n * (double)gemm_k;
-        double agg_flops = flops_per_rank * (double)cf.nranks;
-        double solo_tflops = agg_flops / ((solo_p50_ms * 1e6) * 1e3);
 
         typedef struct {
             char label[64];
@@ -1503,18 +1528,30 @@ int main(int argc, char **argv)
             printf(
                 "================================================================================================================="
                 "==============\n");
-            printf("vxfec Overlapped AI Training Step Benchmark (`%s`, %d Ranks, N=%d, SGEMM %dx%dx%d/rank)\n", api.backend_name,
-                   cf.nranks, ab_iters, gemm_n, gemm_n, gemm_k);
-            printf("  Solo GPU Compute Baseline : p50 = %.2f ms | Aggregate Compute = %.2f TFLOPS (100.0%%)\n", solo_p50_ms,
-                   solo_tflops);
+            if (no_sgemm) {
+                printf("vxfec Collective-Only AI Fabric Benchmark (`%s`, %d Ranks, N=%d)\n", api.backend_name, cf.nranks, ab_iters);
+                printf(
+                    "============================================================================================================="
+                    "==================\n");
+                printf("  Training Collective               |  p50 CCT  | %s | Alg / BusBW      | Drops | SACK | HARQ-IR | "
+                       "RS8/RQ\n",
+                       (ab_iters < 100) ? " Max CCT*" : " p99 CCT ");
+            } else {
+                printf("vxfec Overlapped AI Training Step Benchmark (`%s`, %d Ranks, N=%d, SGEMM %dx%dx%d/rank)\n",
+                       api.backend_name, cf.nranks, ab_iters, gemm_n, gemm_n, gemm_k);
+                printf("  Solo GPU Compute Baseline : p50 = %.2f ms | Aggregate Compute = %.2f TFLOPS (100.0%%)\n", solo_p50_ms,
+                       solo_tflops);
+                printf(
+                    "============================================================================================================="
+                    "==================\n");
+                printf("  Training Collective + SGEMM       |  p50 Step | %s | %s | Eff TFLOPS (Ret) | Drops | SACK | HARQ-IR | "
+                       "RS8/RQ\n",
+                       (ab_iters < 100) ? "Max Step*" : " p99 Step", (ab_iters < 100) ? "Max Stall" : "p99 Stall");
+            }
             printf(
-                "================================================================================================================="
-                "==============\n");
-            printf("  Training Collective + SGEMM       |  p50 Step |  p99 Step | p99 Stall | Eff TFLOPS (Ret) | Drops | SACK | "
-                   "HARQ-IR | RS8/RQ\n");
-            printf(
-                "------------------------------------+-----------+-----------+-----------+------------------+-------+------+------"
-                "---+--------\n");
+                "------------------------------------+-----------+-----------+------------------+-------+------+---------+--------"
+                "%s\n",
+                no_sgemm ? "" : "------------");
             fflush(stdout);
         }
 
@@ -1539,8 +1576,8 @@ int main(int argc, char **argv)
                 break;
             }
 
-            /* warmup overlapped GEMM + collective */
-            bool w_ok = demo_sgemm_launch(&sgemm);
+            /* warmup collective (and overlapped GEMM when enabled) */
+            bool w_ok = no_sgemm || demo_sgemm_launch(&sgemm);
             if (w_ok) {
                 if (tcases[tc].is_alltoall) {
                     w_ok = (api.group_start() == 0);
@@ -1555,7 +1592,7 @@ int main(int argc, char **argv)
                     w_ok = api.all_reduce(d_in, d_out, elems, NCCL_DT_FLOAT32, NCCL_OP_SUM, comm, stream) == 0;
                 }
             }
-            w_ok = w_ok && api.stream_sync(stream) == 0 && api.stream_sync(sgemm.comp_stream) == 0;
+            w_ok = w_ok && api.stream_sync(stream) == 0 && (no_sgemm || api.stream_sync(sgemm.comp_stream) == 0);
             if (!ctrl_all_ok(&cf, w_ok, &ok) || !ok)
                 break;
 
@@ -1593,7 +1630,7 @@ int main(int argc, char **argv)
                 }
 
                 uint64_t t0 = now_ns();
-                bool it_ok = demo_sgemm_launch(&sgemm);
+                bool it_ok = no_sgemm || demo_sgemm_launch(&sgemm);
                 if (it_ok) {
                     if (tcases[tc].is_alltoall) {
                         it_ok = (api.group_start() == 0);
@@ -1608,7 +1645,7 @@ int main(int argc, char **argv)
                         it_ok = api.all_reduce(d_in, d_out, elems, NCCL_DT_FLOAT32, NCCL_OP_SUM, comm, stream) == 0;
                     }
                 }
-                it_ok = it_ok && api.stream_sync(stream) == 0 && api.stream_sync(sgemm.comp_stream) == 0;
+                it_ok = it_ok && api.stream_sync(stream) == 0 && (no_sgemm || api.stream_sync(sgemm.comp_stream) == 0);
                 step_my[it] = now_ns() - t0;
 
                 it_ok = it_ok && api.memcpy_dev(h_out, d_out, bytes, GPU_MEMCPY_D2H) == 0;
@@ -1660,6 +1697,17 @@ int main(int argc, char **argv)
                     ok = false;
                     break;
                 }
+                if (require_ibv_backend) {
+                    bool ibv_ok = (tot.ibv_direct_pkts > 0u && tot.tx_sys_ibv_pkts > 0u && tot.tx_udp_payload_pkts == 0u);
+                    if (!ibv_ok && cf.rank == 0) {
+                        fprintf(stderr,
+                                "ERROR: '%s' requested --backend ibv, but payload did not stay on verbs "
+                                "(ibv_direct_pkts=%" PRIu64 ", tx_sys_ibv_pkts=%" PRIu64 ", tx_udp_payload_pkts=%" PRIu64 ")\n",
+                                tcases[tc].label, tot.ibv_direct_pkts, tot.tx_sys_ibv_pkts, tot.tx_udp_payload_pkts);
+                    }
+                    if (!ctrl_all_ok(&cf, ibv_ok, &ok) || !ok)
+                        break;
+                }
             }
 
             if (cf.rank == 0) {
@@ -1667,17 +1715,28 @@ int main(int argc, char **argv)
                 double p50_ms = (double)step_max[ab_iters / 2] / 1e6;
                 size_t p99_idx = ((size_t)ab_iters * 99u + 99u) / 100u - 1u;
                 double p99_ms = (double)step_max[p99_idx] / 1e6;
-                double stall_ms = (p99_ms > solo_p50_ms) ? (p99_ms - solo_p50_ms) : 0.0;
                 double p50_ns = (double)(step_max[ab_iters / 2] ? step_max[ab_iters / 2] : 1ULL);
-                double eff_tflops = agg_flops / (p50_ns * 1e3);
-                double ret_pct = (solo_tflops > 0.0) ? (100.0 * eff_tflops / solo_tflops) : 0.0;
-                if (ret_pct > 100.0)
-                    ret_pct = 100.0;
                 uint64_t ir = tot.tx_harq_ir_pkts + tot.tx_proactive_rep_pkts;
-                printf("  %-33s | %6.2f ms | %6.2f ms | +%5.2f ms | %5.2f TF (%5.1f%%) | %5" PRIu64 " | %4" PRIu64 " | %7" PRIu64
-                       " | %3" PRIu64 "/%-2" PRIu64 "\n",
-                       tcases[tc].label, p50_ms, p99_ms, stall_ms, eff_tflops, ret_pct, tot.sim_dropped_pkts, tot.tx_sack_retx_pkts,
-                       ir, tot.rx_rs8_decodes, tot.rx_rq_decodes);
+                if (no_sgemm) {
+                    double alg_gbps = (8.0 * (double)bytes) / p50_ns;
+                    double bus_factor = tcases[tc].is_alltoall ? ((double)(cf.nranks - 1) / (double)cf.nranks)
+                                                               : (2.0 * (double)(cf.nranks - 1) / (double)cf.nranks);
+                    double bus_gbps = alg_gbps * bus_factor;
+                    printf("  %-33s | %6.2f ms | %6.2f ms%s| %7.2f/%-7.2fG | %5" PRIu64 " | %4" PRIu64 " | %7" PRIu64 " | %3" PRIu64
+                           "/%-2" PRIu64 "\n",
+                           tcases[tc].label, p50_ms, p99_ms, (ab_iters < 100) ? "*" : " ", alg_gbps, bus_gbps, tot.sim_dropped_pkts,
+                           tot.tx_sack_retx_pkts, ir, tot.rx_rs8_decodes, tot.rx_rq_decodes);
+                } else {
+                    double stall_ms = (p99_ms > solo_p50_ms) ? (p99_ms - solo_p50_ms) : 0.0;
+                    double eff_tflops = agg_flops / (p50_ns * 1e3);
+                    double ret_pct = (solo_tflops > 0.0) ? (100.0 * eff_tflops / solo_tflops) : 0.0;
+                    if (ret_pct > 100.0)
+                        ret_pct = 100.0;
+                    printf("  %-33s | %6.2f ms | %6.2f ms%s| +%5.2f ms | %5.2f TF (%5.1f%%) | %5" PRIu64 " | %4" PRIu64
+                           " | %7" PRIu64 " | %3" PRIu64 "/%-2" PRIu64 "\n",
+                           tcases[tc].label, p50_ms, p99_ms, (ab_iters < 100) ? "*" : " ", stall_ms, eff_tflops, ret_pct,
+                           tot.sim_dropped_pkts, tot.tx_sack_retx_pkts, ir, tot.rx_rs8_decodes, tot.rx_rq_decodes);
+                }
                 fflush(stdout);
             }
         }
@@ -1690,12 +1749,14 @@ int main(int argc, char **argv)
             set_fault(0u, 1u, false);
             set_codec(NULL);
         }
-        demo_sgemm_free(&api, &sgemm);
+        if (!no_sgemm)
+            demo_sgemm_free(&api, &sgemm);
         if (cf.rank == 0 && ok) {
             printf(
                 "================================================================================================================="
                 "==============\n");
-            printf("  Verified 100%% bit-exact GPU FP32 `AllToAll` (3->1 Incast) + `AllReduce` overlapped with GPU `SGEMM`.\n");
+            printf("  Verified 100%% bit-exact GPU FP32 `AllToAll` (3->1 Incast) + `AllReduce`%s.\n",
+                   no_sgemm ? "" : " overlapped with GPU `SGEMM`");
             printf(
                 "================================================================================================================="
                 "==============\n");
@@ -2041,6 +2102,19 @@ int main(int argc, char **argv)
             if (!ctrl_gather_stats(&cf, &my_st, &tot)) {
                 ok = false;
                 break;
+            }
+            if (require_ibv_backend && !require_ibv_gdr) {
+                bool ibv_ok = (tot.ibv_direct_pkts > 0u && tot.tx_sys_ibv_pkts > 0u && tot.tx_udp_payload_pkts == 0u);
+                if (!ibv_ok && cf.rank == 0) {
+                    fprintf(stderr,
+                            "ERROR: phase '%s' requested --backend ibv, but payload did not stay on verbs "
+                            "(ibv_direct_pkts=%" PRIu64 ", tx_sys_ibv_pkts=%" PRIu64 ", tx_udp_payload_pkts=%" PRIu64 ")\n",
+                            phases[p].name, tot.ibv_direct_pkts, tot.tx_sys_ibv_pkts, tot.tx_udp_payload_pkts);
+                }
+                if (!ctrl_all_ok(&cf, ibv_ok, &ok) || !ok) {
+                    ok = false;
+                    break;
+                }
             }
             if (require_ibv_gdr) {
                 /* NCCL may use only some local ranks to carry cross-node traffic. */
