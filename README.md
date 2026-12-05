@@ -27,6 +27,16 @@ The build produces `libvxfec_vk.a` and `libvxfec.a` for embedding, plus `libnccl
 - [RaptorQ](include/vxfec_rq.h) — RFC 6330 coding and a GF(2) mode, compatible with [nanorq](https://github.com/sleepybishop/nanorq).
 - [Burst recovery](include/vxfec_interleave.h) — interleaved GPU buffers that spread a burst of missing data across coding blocks.
 
+`RS8_USE_GAMESTREAM` defaults to `1`, matching nanors. To use the exponent-based
+matrix, set `RS8_USE_GAMESTREAM=0` in a fresh build:
+
+```sh
+make -j$(nproc) CPPFLAGS=-DRS8_USE_GAMESTREAM=0 BUILD_DIR=build/rs8-exp OUT_PREFIX=build/rs8-exp/
+```
+
+Use the same setting when building the library, its callers, and any RS8 peers,
+including NCCL/RCCL plugins. The `_ex` Reed–Solomon APIs take an explicit generator.
+
 ## Use it with NCCL or RCCL
 
 Select the plugin and the network interface that connects your hosts:

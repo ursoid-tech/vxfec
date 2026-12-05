@@ -3,6 +3,18 @@
 
 #include "vxfec_vk.h"
 
+/* Match nanors' build-time generator selection. */
+#ifndef RS8_USE_GAMESTREAM
+#define RS8_USE_GAMESTREAM 1
+#endif
+
+/* Shard limit for the default generator. */
+#if RS8_USE_GAMESTREAM
+#define VXFEC_RS8_MAX_SHARDS 256u
+#else
+#define VXFEC_RS8_MAX_SHARDS 255u
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -11,6 +23,8 @@ extern "C" {
  * strict MDS Cauchy RS8 over GF(256) (poly 0x11d), wire-compatible with nanors:
  *   VXFEC_RS8_GEN_CAUCHY     : A_{m,k} = 1 / ((M + k) ^ m),       K + M <= 256
  *   VXFEC_RS8_GEN_CAUCHY_EXP : A_{m,k} = 1 / (a^(254 - k) + a^m), K + M <= 255
+ * RS8_USE_GAMESTREAM selects the default generator (1 for GameStream, 0 for exponent-based Cauchy).
+ * The _ex APIs take an explicit generator.
  * GPU execution uses 4-bit nibble register-table shaders and requires stride % 4 == 0;
  * CPU execution accepts any byte stride >= 1.
  */

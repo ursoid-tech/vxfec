@@ -6,6 +6,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if RS8_USE_GAMESTREAM
+#define RS8_DEFAULT_GEN VXFEC_RS8_GEN_CAUCHY
+#else
+#define RS8_DEFAULT_GEN VXFEC_RS8_GEN_CAUCHY_EXP
+#endif
+
 struct vxfec_rs8_plan {
     uint32_t K;
     uint32_t M;
@@ -118,7 +124,7 @@ bool vxfec_rs8__encode_matrix_gen(vxfec_rs8_gen_t gen, uint32_t K, uint32_t M, c
 
 bool vxfec_rs8__encode_matrix(uint32_t K, uint32_t M, const uint8_t *parity_m, uint32_t num_parity, uint8_t *Y, size_t m_stride)
 {
-    return vxfec_rs8__encode_matrix_gen(VXFEC_RS8_GEN_CAUCHY, K, M, parity_m, num_parity, Y, m_stride);
+    return vxfec_rs8__encode_matrix_gen(RS8_DEFAULT_GEN, K, M, parity_m, num_parity, Y, m_stride);
 }
 
 vxfec_rs8_plan *vxfec_rs8_encode_plan_new_ex(vxfec_vk_ctx *ctx, vxfec_rs8_gen_t gen, uint32_t K, uint32_t M,
@@ -142,7 +148,7 @@ vxfec_rs8_plan *vxfec_rs8_encode_plan_new_ex(vxfec_vk_ctx *ctx, vxfec_rs8_gen_t 
 
 vxfec_rs8_plan *vxfec_rs8_encode_plan_new(vxfec_vk_ctx *ctx, uint32_t K, uint32_t M, const uint8_t *parity_m, uint32_t num_parity)
 {
-    return vxfec_rs8_encode_plan_new_ex(ctx, VXFEC_RS8_GEN_CAUCHY, K, M, parity_m, num_parity);
+    return vxfec_rs8_encode_plan_new_ex(ctx, RS8_DEFAULT_GEN, K, M, parity_m, num_parity);
 }
 
 bool vxfec_rs8__recovery_matrix_gen(vxfec_rs8_gen_t gen, uint32_t K, uint32_t M, const uint8_t *erased_k, const uint8_t *parity_m,
@@ -230,7 +236,7 @@ bool vxfec_rs8__recovery_matrix_gen(vxfec_rs8_gen_t gen, uint32_t K, uint32_t M,
 bool vxfec_rs8__recovery_matrix(uint32_t K, uint32_t M, const uint8_t *erased_k, const uint8_t *parity_m, uint32_t e, uint8_t *Y,
                                 size_t m_stride)
 {
-    return vxfec_rs8__recovery_matrix_gen(VXFEC_RS8_GEN_CAUCHY, K, M, erased_k, parity_m, e, Y, m_stride);
+    return vxfec_rs8__recovery_matrix_gen(RS8_DEFAULT_GEN, K, M, erased_k, parity_m, e, Y, m_stride);
 }
 
 vxfec_rs8_plan *vxfec_rs8_decode_plan_new_ex(vxfec_vk_ctx *ctx, vxfec_rs8_gen_t gen, uint32_t K, uint32_t M,
@@ -254,7 +260,7 @@ vxfec_rs8_plan *vxfec_rs8_decode_plan_new_ex(vxfec_vk_ctx *ctx, vxfec_rs8_gen_t 
 vxfec_rs8_plan *vxfec_rs8_decode_plan_new(vxfec_vk_ctx *ctx, uint32_t K, uint32_t M, const uint8_t *erased_k,
                                           const uint8_t *parity_m, uint32_t num_erased)
 {
-    return vxfec_rs8_decode_plan_new_ex(ctx, VXFEC_RS8_GEN_CAUCHY, K, M, erased_k, parity_m, num_erased);
+    return vxfec_rs8_decode_plan_new_ex(ctx, RS8_DEFAULT_GEN, K, M, erased_k, parity_m, num_erased);
 }
 
 void vxfec_rs8_plan_free(vxfec_vk_ctx *ctx, vxfec_rs8_plan *plan)
@@ -324,7 +330,7 @@ bool vxfec_rs8_encode_cpu_ex(vxfec_rs8_gen_t gen, uint32_t K, uint32_t M, const 
 bool vxfec_rs8_encode_cpu(uint32_t K, uint32_t M, const uint8_t *sys_rows, uint32_t stride, const uint8_t *parity_m,
                           uint32_t num_parity, uint8_t *parity_out)
 {
-    return vxfec_rs8_encode_cpu_ex(VXFEC_RS8_GEN_CAUCHY, K, M, sys_rows, stride, parity_m, num_parity, parity_out);
+    return vxfec_rs8_encode_cpu_ex(RS8_DEFAULT_GEN, K, M, sys_rows, stride, parity_m, num_parity, parity_out);
 }
 
 bool vxfec_rs8_decode_compact_cpu_ex(vxfec_rs8_gen_t gen, uint32_t K, uint32_t M, uint8_t *compact_k_rows, uint32_t stride,
@@ -359,7 +365,7 @@ bool vxfec_rs8_decode_compact_cpu_ex(vxfec_rs8_gen_t gen, uint32_t K, uint32_t M
 bool vxfec_rs8_decode_compact_cpu(uint32_t K, uint32_t M, uint8_t *compact_k_rows, uint32_t stride, const uint8_t *erased_k,
                                   const uint8_t *parity_m, uint32_t num_erased)
 {
-    return vxfec_rs8_decode_compact_cpu_ex(VXFEC_RS8_GEN_CAUCHY, K, M, compact_k_rows, stride, erased_k, parity_m, num_erased);
+    return vxfec_rs8_decode_compact_cpu_ex(RS8_DEFAULT_GEN, K, M, compact_k_rows, stride, erased_k, parity_m, num_erased);
 }
 
 bool vxfec_rs8_exec_pipelined(vxfec_vk_ctx *ctx, const vxfec_rs8_plan *plan, vxfec_vk_buf *d_buf, uint32_t stride,
@@ -417,8 +423,8 @@ uint64_t vxfec_rs8_submit_raw(vxfec_vk_ctx *ctx, bool is_decode, uint32_t K, uin
                               const uint8_t *parity_m, uint32_t num_out, vxfec_vk_buf *d_buf, uint32_t stride, uint32_t num_blocks,
                               vxfec_vk_buf *out_buf, bool upload_d, bool download_out)
 {
-    return vxfec_rs8_submit_raw_ex(ctx, VXFEC_RS8_GEN_CAUCHY, is_decode, K, M, erased_k, parity_m, num_out, d_buf, stride,
-                                   num_blocks, out_buf, upload_d, download_out);
+    return vxfec_rs8_submit_raw_ex(ctx, RS8_DEFAULT_GEN, is_decode, K, M, erased_k, parity_m, num_out, d_buf, stride, num_blocks,
+                                   out_buf, upload_d, download_out);
 }
 
 uint64_t vxfec_rs8_encode_submit_vram(vxfec_vk_ctx *ctx, uint32_t K, uint32_t M, const uint8_t *parity_m, uint32_t num_parity,
