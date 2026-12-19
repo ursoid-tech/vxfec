@@ -13,9 +13,10 @@
 #      Builds a production `-DVXFEC_ENABLE_SIM=0` `libnccl-vxfec.so` (zero simulator hooks!) and runs
 #      live 4-rank ROCm/CUDA GPU `MoE AllToAll` + `DP AllReduce` + `SGEMM` across the 8-spine Clos.
 #   2. Kernel Soft-RoCEv2 (`sudo ./scripts/rocev2_clos/run_rocev2_clos.sh --rxe`):
-#      Loads `rdma_rxe`, sets `rdma system set netns exclusive`, creates `rxe0` (UDP port 4791, `is_roce=1`)
-#      inside `vxf_h0..3`, and compares Stock RCCL/NCCL `NCCL_IB` (`IBV_QPT_RC`) head-to-head against
-#      `vxfec` (`IBV_QPT_UC` 16 QPs + per-QP UC loss eviction) over the exact same Clos fabric.
+#      Loads `rdma_rxe`, uses `rdma system set netns exclusive` when available (falling back cleanly
+#      to `shared` RDMA netns mode with per-host `vxf_rxe0..3` devices when systemd `PrivateNetwork`
+#      namespaces keep `rdma_nets` busy), and compares Stock RCCL/NCCL `NCCL_IB` (`IBV_QPT_RC`)
+#      head-to-head against `vxfec` (`IBV_QPT_UC` 16 QPs + per-QP UC loss eviction) over the Clos fabric.
 
 set -euo pipefail
 
@@ -140,10 +141,14 @@ fi
 
 WORK_TMP="$(mktemp -d /tmp/vxfec_clos.XXXXXX)"
 ORIG_RDMA_MODE=""
+RXE_SHARED_NETNS=0
+RXE_RUN_ID="$$"
+created_rxe_devs=()
 BG_PIDS=()
 SPINE_PIDS=()
 NIC_PIDS=()
 NIC_COUNT=0
+TBF_LINKS=()
 ELEPHANT_PIDS=()
 HOST_SHAPER_KIND="unshaped"
 ALL_NS=(vxf_h0 vxf_h1 vxf_h2 vxf_h3 vxf_leaf0 vxf_leaf1)
@@ -155,12 +160,26 @@ for ((s = 0; s < NUM_SPINES; s++)); do
     ALL_NS+=("vxf_spine${s}")
 done
 
+rxe_dev_for_host() {
+    local idx="$1"
+    if [[ "$RXE_SHARED_NETNS" -eq 1 ]]; then
+        echo "vxf_rxe${RXE_RUN_ID:-$$}_${idx}"
+    else
+        echo "rxe0"
+    fi
+}
+
 cleanup() {
     set +e
     for p in "${BG_PIDS[@]:-}"; do
         [[ -n "$p" ]] && kill "$p" 2>/dev/null
     done
     wait 2>/dev/null || true
+    if [[ "${RXE_SHARED_NETNS:-0}" -eq 1 ]]; then
+        for rdev in "${created_rxe_devs[@]:-}"; do
+            [[ -n "$rdev" ]] && rdma link del "$rdev" 2>/dev/null || true
+        done
+    fi
     for ns in "${created_namespaces[@]}"; do
         ip netns del "$ns" 2>/dev/null || true
     done
@@ -186,8 +205,13 @@ enable_rxe() {
     case "$original_mode" in
         exclusive) return ;;
         shared)
-            rdma system set netns exclusive
-            ORIG_RDMA_MODE="$original_mode"
+            if rdma system set netns exclusive 2>/dev/null; then
+                ORIG_RDMA_MODE="$original_mode"
+            else
+                # Hosts with active systemd PrivateNetwork namespaces keep rdma_nets busy (-EBUSY);
+                # per-host vxf_rxe<N> names isolate each host netns cleanly in shared RDMA mode.
+                RXE_SHARED_NETNS=1
+            fi
             ;;
         *) echo "Cannot determine original RDMA netns mode" >&2; exit 1 ;;
     esac
@@ -257,6 +281,41 @@ disable_link_offloads() {
     fi
 }
 
+install_tbf_qdisc() {
+    local ns="$1" dev="$2" rate_mbps="$3"
+    if command -v tc >/dev/null 2>&1 &&
+       ip netns exec "$ns" tc qdisc replace dev "$dev" root tbf rate "${rate_mbps}mbit" burst 32kb limit 4mb 2>/dev/null; then
+        return 0
+    fi
+    ip netns exec "$ns" "$ROOT_DIR/build/clos_switch" tbf "$dev" "$rate_mbps" 32768 4194304 2>/dev/null
+}
+
+read_tbf_drops() {
+    local total=0 entry ns dev d
+    for entry in "${TBF_LINKS[@]:-}"; do
+        [[ -z "$entry" ]] && continue
+        ns="${entry%%:*}"
+        dev="${entry#*:}"
+        d=""
+        if command -v tc >/dev/null 2>&1; then
+            d="$(ip netns exec "$ns" tc -s qdisc show dev "$dev" root 2>/dev/null | \
+                awk '{for (i=1; i<NF; i++) if ($i == "dropped" || $i == "(dropped") {gsub(/[^0-9]/, "", $(i+1)); print $(i+1); exit}}')" || true
+        fi
+        if [[ -z "$d" ]]; then
+            d="$(ip netns exec "$ns" "$ROOT_DIR/build/clos_switch" tbf-drops "$dev" 2>/dev/null)" || {
+                echo "ERROR: failed to read kernel sch_tbf drop counter on ${ns}/${dev}" >&2
+                return 1
+            }
+        fi
+        if [[ ! "$d" =~ ^[0-9]+$ ]]; then
+            echo "ERROR: invalid kernel sch_tbf drop counter '${d}' on ${ns}/${dev}" >&2
+            return 1
+        fi
+        total=$(( total + d ))
+    done
+    echo "$total"
+}
+
 # Wire Hosts <-> Leaves (MTU 9000 Jumbo frames so rdma_rxe activates IBV_MTU_4096)
 # Shapes both host egress and leaf->host delivery at HOST_NIC_MBPS across every transport.
 wire_host() {
@@ -270,13 +329,10 @@ wire_host() {
     disable_link_offloads "$leaf_ns" "$l_if"
 
     if [[ "$HOST_NIC_MBPS" -gt 0 ]]; then
-        if command -v tc >/dev/null 2>&1 &&
-           ip netns exec "$h_ns" tc qdisc replace dev eth0 root tbf rate "${HOST_NIC_MBPS}mbit" burst 32kb limit 4mb 2>/dev/null &&
-           ip netns exec "$leaf_ns" tc qdisc replace dev "$l_if" root tbf rate "${HOST_NIC_MBPS}mbit" burst 32kb limit 4mb 2>/dev/null; then
+        if install_tbf_qdisc "$h_ns" eth0 "$HOST_NIC_MBPS" &&
+           install_tbf_qdisc "$leaf_ns" "$l_if" "$HOST_NIC_MBPS"; then
+            TBF_LINKS+=("${h_ns}:eth0" "${leaf_ns}:${l_if}")
             HOST_SHAPER_KIND="kernel sch_tbf @ ${HOST_NIC_MBPS} Mbps"
-        elif [[ "$USE_RXE" -eq 1 ]]; then
-            echo "ERROR: failed to install kernel sch_tbf host shaper (${HOST_NIC_MBPS} Mbps) on $h_ns/eth0" >&2
-            exit 1
         else
             ip -n "$h_ns" link del eth0
             local nic_ns="vxf_nic${h_idx}"
@@ -309,7 +365,10 @@ wire_host() {
     ip netns exec "$h_ns" sysctl -qw net.ipv4.conf.eth0.rp_filter=0
     ip netns exec "$leaf_ns" sysctl -qw "net.ipv4.conf.${l_if}.rp_filter=0"
     if [[ "$USE_RXE" -eq 1 ]]; then
-        ip netns exec "$h_ns" rdma link add rxe0 type rxe netdev eth0
+        local rxe_dev
+        rxe_dev="$(rxe_dev_for_host "$h_idx")"
+        ip netns exec "$h_ns" rdma link add "$rxe_dev" type rxe netdev eth0
+        created_rxe_devs+=("$rxe_dev")
     fi
 }
 
@@ -523,6 +582,7 @@ SPRAY_PORTS=$(( USE_RXE == 1 ? 16 : 32 ))
 PROFILE_TAG="$( [[ "$BENCH_MODE" -eq 1 ]] && echo "BENCHMARK (iters=${ITERS}, trials=${TRIALS}, clean-control=${CLEAN_CONTROL})" || echo "SMOKE/VALIDATION (iters=${ITERS}, trials=${TRIALS}; pass --bench for N=100 + 3 trials + clean control)" )"
 GPU_LAYOUT_DESC="$( [[ "$NUM_GPUS" -ge 4 ]] && echo "1 dedicated GPU/rank across ${NUM_GPUS} GPUs" || echo "4 ranks across $(( NUM_GPUS > 0 ? NUM_GPUS : 1 )) GPU(s)" )"
 WORKLOAD_DESC="$( [[ "$USE_NO_SGEMM" -eq 1 ]] && echo "Collective-only CCT (--no-sgemm; avoids multi-rank single-GPU SGEMM contention)" || echo "Overlapped Collective + SGEMM (--with-sgemm)" )"
+RXE_DESC="$( [[ "$RXE_SHARED_NETNS" -eq 1 ]] && echo "rdma_rxe vxf_rxe0..3 [shared netns]" || echo "rdma_rxe0 [exclusive netns]" )"
 echo "==============================================================================================================================="
 echo "Local ${TOTAL_NS}-Namespace 2-Leaf / ${NUM_SPINES}-Spine L3 Clos Fabric (Production -DVXFEC_ENABLE_SIM=0, Zero Synthetic Drops)"
 echo "  Profile     : ${PROFILE_TAG}"
@@ -530,7 +590,7 @@ echo "  Topology    : [h0,h1] <-> [leaf0 L4-ECMP] <-> [${NUM_SPINES}x spines @ $
 echo "  Host Links  : ${HOST_SHAPER_KIND} (enforced identically on native RC and vxfec) + pacer cap=${HOST_NIC_MBPS} Mbps"
 echo "  GPU / Mode  : ${GPU_LAYOUT_DESC} | ${WORKLOAD_DESC}"
 echo "  CPU Pinning : $( [[ "$TOTAL_CPUS" -ge 20 ]] && echo "Ranks 0..3 -> Shared P-core Pool 0..9 | Elephant -> 10..11 | Spines 0..$((NUM_SPINES-1)) -> Dedicated E-cores 12..$((11 + NUM_SPINES))" || echo "Ranks 0..3 -> P-cores 0..7 | Spines 0..$((NUM_SPINES-1)) -> E-cores 8..$((7 + NUM_SPINES))" )"
-echo "  Transport   : $( [[ "$USE_RXE" -eq 1 ]] && echo "Kernel Soft-RoCEv2 (rdma_rxe0, UDP 4791, MTU 4096)" || echo "Routed Clos Ethernet + GPU GDR (run with 'sudo $0 --rxe' for rdma_rxe)" )"
+echo "  Transport   : $( [[ "$USE_RXE" -eq 1 ]] && echo "Kernel Soft-RoCEv2 (${RXE_DESC}, UDP 4791, MTU 4096)" || echo "Routed Clos Ethernet + GPU GDR (run with 'sudo $0 --rxe' for rdma_rxe)" )"
 echo "==============================================================================================================================="
 
 run_clos_case() {
@@ -551,6 +611,9 @@ run_clos_case() {
     for ((n = 0; n < NIC_COUNT; n++)); do
         nic_d0=$(( nic_d0 + $(read_stat_val "$WORK_TMP/nic${n}.stats" tot_tail_drops) ))
     done
+    local tbf_d0
+    tbf_d0="$(read_tbf_drops)" || return 1
+    nic_d0=$(( nic_d0 + tbf_d0 ))
 
     local rcv_err0=0
     for r in 0 1 2 3; do
@@ -582,12 +645,16 @@ run_clos_case() {
             VXFEC_NCCL_GPU_BACKEND="$gpu_fec_be"
             VXFEC_NCCL_VULKAN="$vk_mode"
         )
+        local rxe_dev
+        rxe_dev="$(rxe_dev_for_host "$r")"
         [[ "$HOST_NIC_MBPS" -gt 0 ]] && env_vars+=(VXFEC_NCCL_MAX_RATE_MBPS="$HOST_NIC_MBPS")
         if [[ "$mode" == "native-ib" ]]; then
-            extra_args+=(--native-ib --ibv-devs rxe0:1)
-            env_vars+=(NCCL_IB_HCA="=rxe0:1" NCCL_IB_ROCE_VERSION_NUM=2)
+            extra_args+=(--native-ib --ibv-devs "${rxe_dev}:1")
+            env_vars+=(NCCL_IB_HCA="=${rxe_dev}:1" NCCL_IB_ROCE_VERSION_NUM=2 NCCL_IB_TIMEOUT="${NCCL_IB_TIMEOUT:-12}")
         elif [[ "$mode" == "vxfec-ibv" ]]; then
-            extra_args+=(--backend ibv --single-codec "$codec" --ibv-devs rxe0:1)
+            extra_args+=(--backend ibv --single-codec "$codec" --ibv-devs "${rxe_dev}:1")
+            # Keep every IBV_QPT_UC symbol inside one IBV_MTU_4096 RoCEv2 frame (4032 + 48B hdr <= 4096)
+            env_vars+=(VXFEC_NCCL_MTU_SYM=4032)
         else
             extra_args+=(--backend udp --single-codec "$codec")
         fi
@@ -682,10 +749,12 @@ run_clos_case() {
         rcv_err1=$(( rcv_err1 + ${re:-0} ))
     done
     local rcv_drops=$(( rcv_err1 - rcv_err0 ))
-    local nic_d1=0
+    local nic_d1=0 tbf_d1
     for ((n = 0; n < NIC_COUNT; n++)); do
         nic_d1=$(( nic_d1 + $(read_stat_val "$WORK_TMP/nic${n}.stats" tot_tail_drops) ))
     done
+    tbf_d1="$(read_tbf_drops)" || return 1
+    nic_d1=$(( nic_d1 + tbf_d1 ))
     local nic_drops=$(( nic_d1 - nic_d0 ))
 
     echo ""

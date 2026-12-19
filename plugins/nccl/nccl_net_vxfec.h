@@ -159,6 +159,10 @@ void vxfec_nccl_set_abort_fault(uint32_t drop_aborts);
 void vxfec_nccl_set_gpu_rx_fault(uint32_t fail_writes);
 void vxfec_nccl_set_congestion_sim(uint32_t ecn_ppm, uint32_t hot_port_mask, uint64_t max_rate_mbps);
 void vxfec_nccl_set_link_delay_ns(uint64_t one_way_delay_ns);
+void vxfec_nccl_set_asymmetric_link_sim(uint32_t primary_port_mask, uint64_t primary_delay_ns, uint64_t backup_delay_ns,
+                                        uint32_t primary_loss_ppm, uint32_t blackout_period_pkts, uint32_t blackout_len_pkts);
+void vxfec_nccl_set_mmu_queue_sim(uint32_t q_port_mask, uint64_t base_delay_ns, uint64_t drain_mbps, uint32_t mmu_cap_bytes,
+                                  uint32_t pkt_bytes);
 void vxfec_nccl_set_codec_override(const char *mode);
 
 #ifdef __cplusplus

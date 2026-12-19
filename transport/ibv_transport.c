@@ -37,9 +37,9 @@ static inline int query_port_via_vctx(struct ibv_context *ctx, uint8_t port_num,
 #define VXFEC_IBV_SIGNAL_MOD 32u
 #define VXFEC_IBV_DEF_MAX_MSG_BYTES (1ULL << 30)
 #define VXFEC_IBV_MAX_STAGE_STRIDE 8320u
-#define VXFEC_IBV_CTRL_RX_DEPTH 128u
+#define VXFEC_IBV_CTRL_RX_DEPTH 512u
 #define VXFEC_IBV_CTRL_RX_STRIDE 128u
-#define VXFEC_IBV_CTRL_TX_DEPTH 128u
+#define VXFEC_IBV_CTRL_TX_DEPTH 512u
 
 typedef struct {
     void *dl;
@@ -1182,12 +1182,17 @@ vxfec_ibv_ep_t *vxfec_ibv_ep_create_duplex(vxfec_ibv_ctx_t *ctx, uint32_t num_qp
                 s += chunk;
             }
         } else if (q_has_ctrl_rx) {
-            uint32_t cslots[VXFEC_IBV_CTRL_RX_DEPTH];
-            for (uint32_t s = 0; s < ep->ctrl_rx_depth; s++)
-                cslots[s] = VXFEC_IBV_CTRL_SLOT_FLAG | s;
-            if (!vxfec_ibv_ep_repost_rx_batch(ep, cslots, ep->ctrl_rx_depth)) {
-                vxfec_ibv_ep_destroy(ep);
-                return NULL;
+            uint32_t cslots[VXFEC_IBV_POLL_MAX];
+            uint32_t s = 0u;
+            while (s < ep->ctrl_rx_depth) {
+                uint32_t chunk = (ep->ctrl_rx_depth - s > VXFEC_IBV_POLL_MAX) ? VXFEC_IBV_POLL_MAX : (ep->ctrl_rx_depth - s);
+                for (uint32_t i = 0; i < chunk; i++)
+                    cslots[i] = VXFEC_IBV_CTRL_SLOT_FLAG | (s + i);
+                if (!vxfec_ibv_ep_repost_rx_batch(ep, cslots, chunk)) {
+                    vxfec_ibv_ep_destroy(ep);
+                    return NULL;
+                }
+                s += chunk;
             }
         }
     }

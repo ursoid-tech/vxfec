@@ -492,7 +492,107 @@ static bool test_harq_math(void)
     (void)swrr_ring_update(&sr, 0x1u, 0u, &stale_pin, 0u, false);
     for (int step = 0; step < 16; step++)
         nonunif = swrr_ring_update(&sr, 0u, 0u, &stale_pin, 0u, true);
-    return (!nonunif && stale_pin == 0u && sr.w[0] == 16u);
+    if (nonunif || stale_pin != 0u || sr.w[0] != 16u)
+        return false;
+
+    /* zero-weight blackhole eviction must emit 0 systematic packets on dead ports and revive cleanly on probe */
+    swrr_ring_init(&sr, 8u, 0x1122334455667788ULL);
+    uint32_t bh_pin = 0u;
+    if (!swrr_ring_update_ex(&sr, 0u, 0x3u, &bh_pin, 0u, 0x3u, false))
+        return false;
+    if (sr.blackhole_mask != 0x3u || sr.w[0] != 0u || sr.w[1] != 0u)
+        return false;
+    uint32_t bh_sum = 0u;
+    for (uint32_t i = 0u; i < 8u; i++)
+        bh_sum += sr.w[i];
+    if (bh_sum != sr.m)
+        return false;
+    for (uint32_t t = 0u; t < 4u * sr.m; t++) {
+        uint32_t p = swrr_ring_next(&sr);
+        if (p == 0u || p == 1u)
+            return false;
+    }
+    /* all-port blackhole mask must be rejected so at least all paths stay active during full outage */
+    if (swrr_ring_sanitize_blackhole(8u, 0xffu) != 0u)
+        return false;
+    /* out-of-band probe arrival revives port 0 to w=1 while port 1 stays at w=0 */
+    if (!swrr_ring_update_ex(&sr, 0u, 0u, &bh_pin, 0x1u, 0x3u, true))
+        return false;
+    if (sr.blackhole_mask != 0x2u || sr.w[0] != 1u || sr.w[1] != 0u)
+        return false;
+    /* subsequent clean probes ramp both ports back to uniform share */
+    (void)swrr_ring_update_ex(&sr, 0u, 0u, &bh_pin, 0x2u, 0x2u, true);
+    for (int step = 0; step < 32; step++)
+        nonunif = swrr_ring_update_ex(&sr, 0u, 0u, &bh_pin, 0x3u, 0u, true);
+    if (nonunif || sr.blackhole_mask != 0u || bh_pin != 0u || sr.w[0] != 16u || sr.w[1] != 16u)
+        return false;
+
+    /* delay-skew deflection halves weight smoothly and requires clean probes before ramping back up */
+    swrr_ring_init(&sr, 4u, 0ULL);
+    uint32_t d_pin = 0u;
+    if (!swrr_ring_update_delay(&sr, 0u, 0x1u, 0u, &d_pin, 0u, 0u, false) || sr.w[0] != 8u || (d_pin & 0x1u) == 0u)
+        return false;
+    (void)swrr_ring_update_delay(&sr, 0u, 0x1u, 0u, &d_pin, 0u, 0u, false);
+    (void)swrr_ring_update_delay(&sr, 0u, 0x1u, 0u, &d_pin, 0u, 0u, false);
+    (void)swrr_ring_update_delay(&sr, 0u, 0x1u, 0u, &d_pin, 0u, 0u, false);
+    if (sr.w[0] != 1u || d_pin != 0x1u)
+        return false;
+    /* unprobed clean ACKs must not oscillate w[0] off the floor while port 0 was not sampled */
+    for (int step = 0; step < 8; step++)
+        (void)swrr_ring_update_delay(&sr, 0u, 0u, 0u, &d_pin, 0xEu, 0u, true);
+    if (sr.w[0] != 1u || d_pin != 0x1u)
+        return false;
+    /* clean probe arrivals on port 0 restore uniform weight */
+    for (int step = 0; step < 16; step++)
+        nonunif = swrr_ring_update_delay(&sr, 0u, 0u, 0u, &d_pin, 0x1u, 0u, true);
+    if (nonunif || d_pin != 0u || sr.w[0] != 16u)
+        return false;
+
+    /* localized ECMP delay must not cut harq_pacer_t rate, whereas all-port non-ECN incast cuts rate and clamps parity */
+    harq_pacer_t mp_p;
+    harq_pacer_init(&mp_p, 512 * 1024, 32 * 1024, 4 * 1024 * 1024, 10000000ULL, 1000000000ULL, 100000ULL, 1000ULL);
+    (void)harq_pacer_on_ack_mp(&mp_p, 65536u, 100000ULL, 16u, 0u, false, false, 100000ULL);
+    uint64_t rate_before_loc = mp_p.rate_Bps;
+    uint64_t cwnd_before_loc = mp_p.cwnd_bytes;
+    if (harq_pacer_on_ack_mp(&mp_p, 65536u, 900000ULL, 16u, 0u, true, false, 250000ULL))
+        return false;
+    if (mp_p.rate_Bps != rate_before_loc || mp_p.cwnd_bytes < cwnd_before_loc || harq_pacer_effective_cong(&mp_p) != 0.0)
+        return false;
+    if (!harq_pacer_on_ack_mp(&mp_p, 65536u, 900000ULL, 16u, 0u, false, true, 500000ULL))
+        return false;
+    if (mp_p.rate_Bps >= rate_before_loc || mp_p.cong_level != 0.0 || harq_pacer_effective_cong(&mp_p) < 0.50)
+        return false;
+    uint32_t mp_clamped = 0u;
+    uint32_t mp_p0 = harq_paced_iid_parity(128u, 0.10, 0u, 128u, harq_pacer_effective_cong(&mp_p), &mp_clamped);
+    if (mp_p0 != 0u || mp_clamped == 0u)
+        return false;
+
+    /* delay velocity (d_dot): cut on growing queue, hold steady while draining above target, cut if stalled, recover below target
+     */
+    harq_pacer_t vel_p;
+    harq_pacer_init(&vel_p, 512 * 1024, 32 * 1024, 4 * 1024 * 1024, 10000000ULL, 1000000000ULL, 100000ULL, 1000ULL);
+    (void)harq_pacer_on_ack_mp(&vel_p, 65536u, 100000ULL, 16u, 0u, false, false, 100000ULL);
+    if (!harq_pacer_on_ack_mp(&vel_p, 65536u, 650000ULL, 16u, 0u, false, false, 300000ULL))
+        return false;
+    uint64_t cut1_rate = vel_p.rate_Bps;
+    uint64_t cut1_cwnd = vel_p.cwnd_bytes;
+    if (cut1_rate >= 1000000000ULL)
+        return false;
+    /* post-cooldown samples while queue drains (550 us -> 380 us -> 220 us qdelay, all > 100 us target) must hold steady */
+    if (harq_pacer_on_ack_mp(&vel_p, 65536u, 480000ULL, 16u, 0u, false, false, 1500000ULL))
+        return false;
+    if (harq_pacer_on_ack_mp(&vel_p, 65536u, 320000ULL, 16u, 0u, false, false, 2700000ULL))
+        return false;
+    if (vel_p.rate_Bps != cut1_rate || vel_p.cwnd_bytes != cut1_cwnd)
+        return false;
+    /* if draining stalls/reverses above target (d_dot >= 0), pacer cuts again */
+    if (!harq_pacer_on_ack_mp(&vel_p, 65536u, 340000ULL, 16u, 0u, false, false, 3900000ULL) || vel_p.rate_Bps >= cut1_rate)
+        return false;
+    uint64_t cut2_rate = vel_p.rate_Bps;
+    /* once queue drains below target_qdelay_ns, normal midpoint recovery resumes */
+    if (harq_pacer_on_ack_mp(&vel_p, 131072u, 150000ULL, 32u, 0u, false, false, 5200000ULL) || vel_p.rate_Bps <= cut2_rate)
+        return false;
+    return true;
 }
 
 static bool test_ifname_filter_syntax(void)
@@ -4998,7 +5098,10 @@ static struct {
     uint32_t drop_rdma_rem;
     uint32_t drop_rdma_qpn;
     uint32_t drop_rdma_every;
+    uint32_t drop_send_qpn;
     uint32_t qp_rdma_wrs[MOCK_MAX_QPS];
+    uint32_t qp_sys_rdma_wrs[MOCK_MAX_QPS];
+    uint32_t qp_send_wrs[MOCK_MAX_QPS];
     uint32_t dropped_rdma_pkts;
     uint32_t recv_wqes_consumed;
     vxfec_vk_ctx *vk_ctx;
@@ -5164,6 +5267,16 @@ static int mock_ibv_post_send(struct ibv_qp *raw_qp, struct ibv_send_wr *wr, str
 
         if (mqp->dest_qpn != 0u && it->opcode == IBV_WR_SEND) {
             bool drop_uc = false;
+            if (!is_self) {
+                for (int qi = 0; qi < MOCK_MAX_QPS; qi++) {
+                    if (g_mock_qps[qi] == mqp) {
+                        g_mock_ibv.qp_send_wrs[qi]++;
+                        if (g_mock_ibv.drop_send_qpn != 0u && raw_qp->qp_num == g_mock_ibv.drop_send_qpn)
+                            drop_uc = true;
+                        break;
+                    }
+                }
+            }
             if (g_mock_ibv.drop_tag != 0u && it->num_sge > 0 && it->sg_list[0].length >= sizeof(test_wire_hdr_t)) {
                 test_wire_hdr_t wh;
                 memcpy(&wh, (const void *)(uintptr_t)it->sg_list[0].addr, sizeof(wh));
@@ -5235,6 +5348,8 @@ static int mock_ibv_post_send(struct ibv_qp *raw_qp, struct ibv_send_wr *wr, str
                 for (int qi = 0; qi < MOCK_MAX_QPS; qi++) {
                     if (g_mock_qps[qi] == mqp) {
                         uint32_t seq = ++g_mock_ibv.qp_rdma_wrs[qi];
+                        if (!is_rep_imm)
+                            g_mock_ibv.qp_sys_rdma_wrs[qi]++;
                         if (g_mock_ibv.drop_rdma_qpn != 0u && raw_qp->qp_num == g_mock_ibv.drop_rdma_qpn &&
                             g_mock_ibv.drop_rdma_every > 0u && ((seq - 1u) % g_mock_ibv.drop_rdma_every) == 0u) {
                             drop_this_qp = true;
@@ -6906,7 +7021,8 @@ static int run_ibv_mock_tests(void)
             continue;
         uint8_t exp_local = (uint8_t)(0x04u | exp_gf2);
         if (full_hello.base.has_ibv != (uint8_t)(0x02u | exp_local) ||
-            full_hello.base.features != (uint8_t)(VXFEC_HELLO_RDMA_REPAIR | VXFEC_HELLO_CONFIRM | exp_local) ||
+            full_hello.base.features !=
+                (uint8_t)(VXFEC_HELLO_PATH_PROBE | VXFEC_HELLO_RDMA_REPAIR | VXFEC_HELLO_CONFIRM | exp_local) ||
             full_hello.ibv_info.num_qps != h.num_ports) {
             fprintf(stderr, "FAIL: sender 240B RDMA HELLO unexpected flags (b5=%#x feat=%#x qps=%u)\n", full_hello.base.has_ibv,
                     full_hello.base.features, full_hello.ibv_info.num_qps);
@@ -7124,6 +7240,147 @@ static int run_ibv_mock_tests(void)
         if (st.tx_cnp_events < 3u || tail_clean == 0u || tail_hot * 3u > tail_clean) {
             fprintf(stderr, "FAIL: IBV_QPT_UC per-QP deflection did not evict congested QP (cnp=%lu hot=%u clean=%u)\n",
                     (unsigned long)st.tx_cnp_events, tail_hot, tail_clean);
+            goto out;
+        }
+    }
+
+    /* 3a3) verify blackhole recovery probes never RDMA_WRITE into the application receive buffer */
+    {
+        void *lc_bh = NULL, *sc_bh = NULL, *rc_bh = NULL;
+        uint8_t h_bh[NCCL_NET_HANDLE_MAXSIZE] = {0};
+        if (net->listen(0, h_bh, &lc_bh) != ncclSuccess || !lc_bh)
+            goto out;
+        for (int spin = 0; spin < 50000 && (!sc_bh || !rc_bh); spin++) {
+            if (!sc_bh && net->connect(0, h_bh, &sc_bh, NULL) != ncclSuccess)
+                goto out;
+            if (!rc_bh && net->accept(lc_bh, &rc_bh, NULL) != ncclSuccess)
+                goto out;
+        }
+        net->closeListen(lc_bh);
+        if (!sc_bh || !rc_bh)
+            goto out;
+
+        const size_t bh_sz = 262144u;
+        uint8_t *bh_tx = (uint8_t *)malloc(bh_sz);
+        uint8_t *bh_rx = (uint8_t *)calloc(1, bh_sz);
+        int bh_tfd = memfd_create("vxfec_bh_tx", MFD_CLOEXEC);
+        int bh_rfd = memfd_create("vxfec_bh_rx", MFD_CLOEXEC);
+        void *bh_tmr = NULL, *bh_rmr = NULL;
+        bool bh_ok = bh_tx && bh_rx && bh_tfd >= 0 && bh_rfd >= 0 && ftruncate(bh_tfd, (off_t)bh_sz) == 0 &&
+                     ftruncate(bh_rfd, (off_t)bh_sz) == 0 &&
+                     net->regMrDmaBuf(sc_bh, bh_tx, bh_sz, NCCL_PTR_CUDA, 0u, bh_tfd, &bh_tmr) == ncclSuccess &&
+                     net->regMrDmaBuf(rc_bh, bh_rx, bh_sz, NCCL_PTR_CUDA, 0u, bh_rfd, &bh_rmr) == ncclSuccess;
+        if (bh_tfd >= 0)
+            close(bh_tfd);
+        if (bh_rfd >= 0)
+            close(bh_rfd);
+
+        int bh_qi = -1;
+        uint32_t bh_qpn = 0u, evict_rdma0 = 0u, evict_all_rdma0 = 0u, evict_send0 = 0u;
+        uint32_t evict_rdma1 = 0u, evict_all_rdma1 = 0u, evict_send1 = 0u, healed_rdma0 = 0u, healed_rdma1 = 0u;
+        int evict_iter = -1, heal_iter = -1;
+        pthread_mutex_lock(&g_mock_ibv_mtx);
+        memset(g_mock_ibv.qp_rdma_wrs, 0, sizeof(g_mock_ibv.qp_rdma_wrs));
+        memset(g_mock_ibv.qp_sys_rdma_wrs, 0, sizeof(g_mock_ibv.qp_sys_rdma_wrs));
+        memset(g_mock_ibv.qp_send_wrs, 0, sizeof(g_mock_ibv.qp_send_wrs));
+        g_mock_ibv.drop_rdma_qpn = 0u;
+        g_mock_ibv.drop_rdma_every = 0u;
+        g_mock_ibv.drop_send_qpn = 0u;
+        pthread_mutex_unlock(&g_mock_ibv_mtx);
+
+        vxfec_send_comm_t *sc_bh_impl = (vxfec_send_comm_t *)sc_bh;
+        for (int iter = 0; bh_ok && iter < 40; iter++) {
+            if (iter == 1) {
+                pthread_mutex_lock(&g_mock_ibv_mtx);
+                int seen = 0;
+                for (int i = 0; i < MOCK_MAX_QPS; i++) {
+                    if (g_mock_qps[i] && g_mock_ibv.qp_sys_rdma_wrs[i] > 0u) {
+                        if (++seen == 2) {
+                            bh_qi = i;
+                            bh_qpn = g_mock_qps[i]->qp.qp_num;
+                            break;
+                        }
+                    }
+                }
+                g_mock_ibv.drop_rdma_qpn = bh_qpn;
+                g_mock_ibv.drop_rdma_every = 1u;
+                g_mock_ibv.drop_send_qpn = bh_qpn;
+                pthread_mutex_unlock(&g_mock_ibv_mtx);
+                if (bh_qi < 0 || bh_qpn == 0u)
+                    bh_ok = false;
+            } else if (evict_iter < 0 && iter > 1 && sc_bh_impl->blackhole_mask != 0u) {
+                evict_iter = iter;
+                pthread_mutex_lock(&g_mock_ibv_mtx);
+                evict_rdma0 = g_mock_ibv.qp_sys_rdma_wrs[bh_qi];
+                evict_all_rdma0 = g_mock_ibv.qp_rdma_wrs[bh_qi];
+                evict_send0 = g_mock_ibv.qp_send_wrs[bh_qi];
+                pthread_mutex_unlock(&g_mock_ibv_mtx);
+            } else if (evict_iter >= 0 && heal_iter < 0 && iter == evict_iter + 8) {
+                heal_iter = iter;
+                pthread_mutex_lock(&g_mock_ibv_mtx);
+                evict_rdma1 = g_mock_ibv.qp_sys_rdma_wrs[bh_qi];
+                evict_all_rdma1 = g_mock_ibv.qp_rdma_wrs[bh_qi];
+                evict_send1 = g_mock_ibv.qp_send_wrs[bh_qi];
+                g_mock_ibv.drop_rdma_qpn = 0u;
+                g_mock_ibv.drop_rdma_every = 0u;
+                g_mock_ibv.drop_send_qpn = 0u;
+                healed_rdma0 = g_mock_ibv.qp_sys_rdma_wrs[bh_qi];
+                pthread_mutex_unlock(&g_mock_ibv_mtx);
+            } else if (heal_iter >= 0 && iter == heal_iter + 10) {
+                break;
+            }
+            if (!bh_ok)
+                break;
+
+            for (size_t b = 0; b < bh_sz; b++)
+                bh_tx[b] = (uint8_t)((b * 53u + (size_t)iter * 29u + 7u) & 0xffu);
+            memset(bh_rx, 0xa5u, bh_sz);
+
+            void *s_bh = NULL, *r_bh = NULL, *vp_rx = bh_rx;
+            int cap_bh = (int)bh_sz, tag_bh = 870 + iter, sd_bh = 0, rd_bh = 0, got_bh = 0;
+            if (net->irecv(rc_bh, 1, &vp_rx, &cap_bh, &tag_bh, &bh_rmr, &r_bh) != ncclSuccess || !r_bh ||
+                net->isend(sc_bh, bh_tx, (int)bh_sz, tag_bh, bh_tmr, &s_bh) != ncclSuccess || !s_bh) {
+                bh_ok = false;
+                break;
+            }
+            for (int spin = 0; spin < 200000 && (!sd_bh || !rd_bh); spin++) {
+                if (!sd_bh && net->test(s_bh, &sd_bh, NULL) != ncclSuccess)
+                    break;
+                if (!rd_bh && net->test(r_bh, &rd_bh, &got_bh) != ncclSuccess)
+                    break;
+                if (!sd_bh && !rd_bh && (spin & 63) == 63)
+                    usleep(100);
+            }
+            if (!sd_bh || !rd_bh || got_bh != (int)bh_sz || memcmp(bh_tx, bh_rx, bh_sz) != 0)
+                bh_ok = false;
+        }
+
+        uint32_t final_bh_mask = sc_bh_impl->blackhole_mask;
+        pthread_mutex_lock(&g_mock_ibv_mtx);
+        if (bh_qi >= 0)
+            healed_rdma1 = g_mock_ibv.qp_sys_rdma_wrs[bh_qi];
+        g_mock_ibv.drop_rdma_qpn = 0u;
+        g_mock_ibv.drop_rdma_every = 0u;
+        g_mock_ibv.drop_send_qpn = 0u;
+        pthread_mutex_unlock(&g_mock_ibv_mtx);
+
+        if (bh_rmr)
+            net->deregMr(rc_bh, bh_rmr);
+        if (bh_tmr)
+            net->deregMr(sc_bh, bh_tmr);
+        free(bh_rx);
+        free(bh_tx);
+        net->closeSend(sc_bh);
+        net->closeRecv(rc_bh);
+
+        if (!bh_ok || evict_iter < 0 || heal_iter < 0 || (evict_rdma1 - evict_rdma0) != 0u ||
+            (evict_all_rdma1 - evict_all_rdma0) != 0u || (evict_send1 - evict_send0) == 0u || final_bh_mask != 0u ||
+            (healed_rdma1 - healed_rdma0) == 0u) {
+            fprintf(stderr,
+                    "FAIL: RDMA blackhole recovery probe violated buffer safety or revival (ok=%d evict=%d heal=%d sys_rdma=%u "
+                    "all_rdma=%u send=%u bh=0x%x healed=%u)\n",
+                    bh_ok, evict_iter, heal_iter, evict_rdma1 - evict_rdma0, evict_all_rdma1 - evict_all_rdma0,
+                    evict_send1 - evict_send0, final_bh_mask, healed_rdma1 - healed_rdma0);
             goto out;
         }
     }

@@ -181,6 +181,7 @@ typedef struct {
     uint32_t m;
     uint32_t cursor;
     uint32_t build_rem;
+    uint32_t blackhole_mask;
     uint16_t origin_cursor;
     bool nonuniform;
     uint8_t perm[SWRR_RING_MAX_PORTS];
@@ -191,6 +192,17 @@ typedef struct {
     int16_t origin_cur[SWRR_RING_MAX_PORTS];
     uint8_t ring[SWRR_RING_MAX_LEN];
 } swrr_ring_t;
+
+static inline uint32_t swrr_ring_sanitize_blackhole(uint32_t n, uint32_t bh_mask)
+{
+    if (n <= 1u || bh_mask == 0u)
+        return 0u;
+    uint32_t valid_bits = (n >= 32u) ? ~0u : ((1u << n) - 1u);
+    uint32_t bh = bh_mask & valid_bits;
+    if ((uint32_t)__builtin_popcount(bh) >= n)
+        return 0u;
+    return bh;
+}
 
 static inline uint32_t swrr_step4(int16_t cur[4], const int16_t pw[4], int16_t total)
 {
@@ -285,6 +297,10 @@ static inline void swrr_ring_sync_cur_to_cursor(swrr_ring_t *r)
         idx = (idx + 1u < m) ? (idx + 1u) : 0u;
     }
     for (uint32_t k = 0u; k < n; k++) {
+        if (r->pw[k] <= 0) {
+            r->cur[k] = -16384;
+            continue;
+        }
         int32_t c = (int32_t)r->origin_cur[k] + (int32_t)delta * (int32_t)r->pw[k] - (int32_t)m * (int32_t)hits[r->perm[k]];
         r->cur[k] = (int16_t)c;
     }
@@ -308,7 +324,7 @@ static inline void swrr_ring_apply_w(swrr_ring_t *r, bool eager_reset)
 
     if (eager_reset) {
         for (uint32_t k = 0u; k < SWRR_RING_MAX_PORTS; k++) {
-            if (k < n) {
+            if (k < n && r->w[r->perm[k]] > 0u) {
                 r->pw[k] = (int16_t)r->w[r->perm[k]];
                 r->cur[k] = 0;
                 r->origin_cur[k] = 0;
@@ -332,9 +348,11 @@ static inline void swrr_ring_apply_w(swrr_ring_t *r, bool eager_reset)
 
     swrr_ring_sync_cur_to_cursor(r);
     for (uint32_t k = 0u; k < SWRR_RING_MAX_PORTS; k++) {
-        if (k < n) {
+        if (k < n && r->w[r->perm[k]] > 0u) {
+            int16_t c = (r->cur[k] <= -16384) ? 0 : r->cur[k];
             r->pw[k] = (int16_t)r->w[r->perm[k]];
-            r->origin_cur[k] = r->cur[k];
+            r->cur[k] = c;
+            r->origin_cur[k] = c;
         } else {
             r->pw[k] = 0;
             r->cur[k] = -16384;
@@ -419,11 +437,18 @@ static inline void swrr_ring_sync_from_q(swrr_ring_t *r, bool force_build)
 {
     const uint32_t n = r->n;
     const uint32_t m = r->m;
+    const uint32_t bh = swrr_ring_sanitize_blackhole(n, r->blackhole_mask);
     uint16_t next_w[SWRR_RING_MAX_PORTS];
     uint32_t rem[SWRR_RING_MAX_PORTS];
     uint32_t assigned = 0u;
 
     for (uint32_t i = 0u; i < n; i++) {
+        if (((bh >> i) & 1u) != 0u) {
+            r->q_w[i] = 0u;
+            next_w[i] = 0u;
+            rem[i] = 0u;
+            continue;
+        }
         uint32_t q = r->q_w[i] / SWRR_RING_Q_UNIT;
         uint32_t f = r->q_w[i] % SWRR_RING_Q_UNIT;
         if (q == 0u) {
@@ -441,12 +466,16 @@ static inline void swrr_ring_sync_from_q(swrr_ring_t *r, bool force_build)
         bool found = false;
         for (uint32_t k = 0u; k < n; k++) {
             uint32_t p = r->perm[k];
+            if (((bh >> p) & 1u) != 0u)
+                continue;
             if (!found || rem[p] > best_rem) {
                 best = p;
                 best_rem = rem[p];
                 found = true;
             }
         }
+        if (!found)
+            break;
         next_w[best]++;
         rem[best] = 0u;
         assigned++;
@@ -457,7 +486,7 @@ static inline void swrr_ring_sync_from_q(swrr_ring_t *r, bool force_build)
         uint16_t best_w = 0u;
         for (uint32_t k = 0u; k < n; k++) {
             uint32_t p = r->perm[k];
-            if (next_w[p] > 1u && next_w[p] > best_w) {
+            if (((bh >> p) & 1u) == 0u && next_w[p] > 1u && next_w[p] > best_w) {
                 best = p;
                 best_w = next_w[p];
             }
@@ -468,7 +497,7 @@ static inline void swrr_ring_sync_from_q(swrr_ring_t *r, bool force_build)
         assigned--;
     }
 
-    bool nonunif = false;
+    bool nonunif = (bh != 0u);
     bool w_changed = force_build;
     uint32_t tot_q = m * SWRR_RING_Q_UNIT;
     uint32_t base_q = tot_q / n;
@@ -495,6 +524,7 @@ static inline void swrr_ring_renorm_q(swrr_ring_t *r, uint32_t prefer_skip_mask,
                                       uint32_t unprobed_pinned_mask)
 {
     const uint32_t n = r->n;
+    const uint32_t bh = swrr_ring_sanitize_blackhole(n, r->blackhole_mask);
     const uint32_t tot = r->m * SWRR_RING_Q_UNIT;
     const uint32_t unif_q = tot / n;
     const uint32_t cap_q = (n <= 4u) ? (tot - SWRR_RING_Q_UNIT) : (4u * unif_q);
@@ -507,6 +537,10 @@ static inline void swrr_ring_renorm_q(swrr_ring_t *r, uint32_t prefer_skip_mask,
 
     uint64_t cur_sum = 0ULL;
     for (uint32_t i = 0u; i < n; i++) {
+        if (((bh >> i) & 1u) != 0u) {
+            r->q_w[i] = 0u;
+            continue;
+        }
         if (r->q_w[i] < SWRR_RING_Q_UNIT)
             r->q_w[i] = SWRR_RING_Q_UNIT;
         if (r->q_w[i] > cap_q)
@@ -515,12 +549,12 @@ static inline void swrr_ring_renorm_q(swrr_ring_t *r, uint32_t prefer_skip_mask,
     }
 
     /* water-fill healthy paths up to cap_q, then relax cap_q on healthy paths before
-     * spilling to congested or loss-pinned tiers */
+     * spilling to congested or loss-pinned tiers; blackholed paths stay strictly at zero */
     const uint32_t pass_masks[8] = {prefer_skip_mask, prefer_skip_mask, hard_hot_mask,        hard_hot_mask,
                                     pinned_mask,      pinned_mask,      unprobed_pinned_mask, 0u};
     const uint32_t pass_caps[8] = {cap_q, tot, cap_q, tot, cap_q, tot, tot, tot};
     for (int pass = 0; pass < 8 && cur_sum < tot; pass++) {
-        uint32_t mask = pass_masks[pass];
+        uint32_t mask = pass_masks[pass] | bh;
         uint32_t pass_cap = pass_caps[pass];
         while (cur_sum < tot) {
             uint32_t cnt = 0u;
@@ -554,6 +588,8 @@ static inline void swrr_ring_renorm_q(swrr_ring_t *r, uint32_t prefer_skip_mask,
         uint64_t free_surplus = 0ULL;
         for (uint32_t k = 0u; k < n; k++) {
             uint32_t i = r->perm[k];
+            if (((bh >> i) & 1u) != 0u)
+                continue;
             uint32_t floor_q = (pass == 0) ? target_q[i] : SWRR_RING_Q_UNIT;
             if (((pass == 0 && ((prefer_skip_mask >> i) & 1u) != 0u)) || r->q_w[i] <= floor_q)
                 continue;
@@ -565,6 +601,8 @@ static inline void swrr_ring_renorm_q(swrr_ring_t *r, uint32_t prefer_skip_mask,
         if (excess >= free_surplus) {
             for (uint32_t k = 0u; k < n; k++) {
                 uint32_t i = r->perm[k];
+                if (((bh >> i) & 1u) != 0u)
+                    continue;
                 uint32_t floor_q = (pass == 0) ? target_q[i] : SWRR_RING_Q_UNIT;
                 if (((pass == 0 && ((prefer_skip_mask >> i) & 1u) != 0u)) || r->q_w[i] <= floor_q)
                     continue;
@@ -574,6 +612,8 @@ static inline void swrr_ring_renorm_q(swrr_ring_t *r, uint32_t prefer_skip_mask,
         } else {
             for (uint32_t k = 0u; k < n && cur_sum > tot; k++) {
                 uint32_t i = r->perm[k];
+                if (((bh >> i) & 1u) != 0u)
+                    continue;
                 uint32_t floor_q = (pass == 0) ? target_q[i] : SWRR_RING_Q_UNIT;
                 if (((pass == 0 && ((prefer_skip_mask >> i) & 1u) != 0u)) || r->q_w[i] <= floor_q)
                     continue;
@@ -599,6 +639,7 @@ static inline void swrr_ring_init(swrr_ring_t *r, uint32_t n, uint64_t seed)
     if (n > SWRR_RING_MAX_PORTS)
         n = SWRR_RING_MAX_PORTS;
     r->n = n;
+    r->blackhole_mask = 0u;
     for (uint32_t i = 0u; i < SWRR_RING_MAX_PORTS; i++) {
         r->perm[i] = (uint8_t)i;
         r->q_w[i] = 0u;
@@ -659,6 +700,7 @@ static inline void swrr_ring_set_weights(swrr_ring_t *r, const int32_t *weights,
         return;
     if (r->n != n || r->m == 0u)
         swrr_ring_init(r, n, 0ULL);
+    r->blackhole_mask = 0u;
     if (r->n <= 1u || !weights) {
         uint32_t tot_q = r->m * SWRR_RING_Q_UNIT;
         uint32_t base_q = tot_q / r->n;
@@ -707,8 +749,9 @@ static inline uint32_t swrr_ring_next(swrr_ring_t *r)
     return p;
 }
 
-static inline bool swrr_ring_update(swrr_ring_t *r, uint32_t ecn_hot_mask, uint32_t loss_hot_mask, uint32_t *loss_pinned_mask,
-                                    uint32_t probed_mask, bool is_clean_ack)
+static inline bool swrr_ring_update_delay(swrr_ring_t *r, uint32_t ecn_hot_mask, uint32_t delay_hot_mask, uint32_t loss_hot_mask,
+                                          uint32_t *loss_pinned_mask, uint32_t probed_mask, uint32_t blackhole_mask,
+                                          bool is_clean_ack)
 {
     if (!r || r->n <= 1u)
         return false;
@@ -723,7 +766,12 @@ static inline bool swrr_ring_update(swrr_ring_t *r, uint32_t ecn_hot_mask, uint3
         target_q[r->perm[k]] = base_q + ((k < rem_q) ? 1u : 0u);
     const uint32_t step_q = (base_q >= 16u) ? (base_q / 16u) : 1u;
 
-    uint32_t prev_pinned = 0u;
+    uint32_t prev_bh = swrr_ring_sanitize_blackhole(n, r->blackhole_mask);
+    uint32_t next_bh = swrr_ring_sanitize_blackhole(n, blackhole_mask & ~probed_mask);
+    bool bh_changed = (next_bh != prev_bh);
+    r->blackhole_mask = next_bh;
+
+    uint32_t prev_pinned = prev_bh | next_bh;
     if (loss_pinned_mask) {
         uint32_t raw_pin = *loss_pinned_mask & valid_bits;
         for (uint32_t i = 0u; i < n; i++) {
@@ -731,24 +779,43 @@ static inline bool swrr_ring_update(swrr_ring_t *r, uint32_t ecn_hot_mask, uint3
                 prev_pinned |= (1u << i);
         }
     }
-    uint32_t pinned = prev_pinned;
-    uint32_t hot_mask = (ecn_hot_mask | loss_hot_mask) & valid_bits;
-
-    if (hot_mask != 0u) {
-        pinned |= (loss_hot_mask & valid_bits);
-        bool changed = false;
+    uint32_t revived_bh = prev_bh & ~next_bh;
+    if (revived_bh != 0u) {
         for (uint32_t i = 0u; i < n; i++) {
+            if (((revived_bh >> i) & 1u) != 0u && r->q_w[i] < SWRR_RING_Q_UNIT)
+                r->q_w[i] = SWRR_RING_Q_UNIT;
+        }
+    }
+    if (next_bh != 0u) {
+        for (uint32_t i = 0u; i < n; i++) {
+            if (((next_bh >> i) & 1u) != 0u)
+                r->q_w[i] = 0u;
+        }
+    }
+    uint32_t pinned = prev_pinned;
+    /* healed blackhole ports revive directly to the w=1 probe floor on their recovery packet */
+    uint32_t eff_probed = probed_mask & ~revived_bh;
+    uint32_t halve_mask = ((ecn_hot_mask | delay_hot_mask) & valid_bits) & ~next_bh;
+    uint32_t hot_mask = (halve_mask | (loss_hot_mask & valid_bits)) & ~next_bh;
+
+    if (hot_mask != 0u || bh_changed) {
+        /* delay-skewed paths halve weight smoothly like ECN, and require a clean probe to step back up */
+        pinned |= (((loss_hot_mask | delay_hot_mask) & valid_bits) | next_bh);
+        bool changed = bh_changed;
+        for (uint32_t i = 0u; i < n; i++) {
+            if (((next_bh >> i) & 1u) != 0u)
+                continue;
             uint32_t prev = r->q_w[i];
             if (((loss_hot_mask >> i) & 1u) != 0u) {
                 r->q_w[i] = SWRR_RING_Q_UNIT;
-            } else if (((ecn_hot_mask >> i) & 1u) != 0u) {
+            } else if (((halve_mask >> i) & 1u) != 0u) {
                 uint32_t half = prev >> 1u;
                 r->q_w[i] = (half >= SWRR_RING_Q_UNIT) ? half : SWRR_RING_Q_UNIT;
             }
             if (r->q_w[i] != prev)
                 changed = true;
         }
-        uint32_t clean_probed = (probed_mask & ~hot_mask) & prev_pinned;
+        uint32_t clean_probed = ((eff_probed & ~hot_mask) & prev_pinned) & ~next_bh;
         if (clean_probed != 0u) {
             for (uint32_t i = 0u; i < n; i++) {
                 if (((clean_probed >> i) & 1u) != 0u && r->q_w[i] < target_q[i]) {
@@ -761,12 +828,12 @@ static inline bool swrr_ring_update(swrr_ring_t *r, uint32_t ecn_hot_mask, uint3
             }
         }
         if (changed) {
-            uint32_t unprobed_pinned = pinned & ~clean_probed;
+            uint32_t unprobed_pinned = (pinned & ~clean_probed) | next_bh;
             swrr_ring_renorm_q(r, hot_mask | pinned, hot_mask | unprobed_pinned, pinned, unprobed_pinned);
             swrr_ring_sync_from_q(r, false);
         }
         for (uint32_t i = 0u; i < n; i++) {
-            if (r->q_w[i] >= target_q[i])
+            if (((next_bh >> i) & 1u) == 0u && r->q_w[i] >= target_q[i])
                 pinned &= ~(1u << i);
         }
         if (loss_pinned_mask)
@@ -779,17 +846,19 @@ static inline bool swrr_ring_update(swrr_ring_t *r, uint32_t ecn_hot_mask, uint3
             *loss_pinned_mask = 0u;
         return false;
     }
-    if (!is_clean_ack && (probed_mask & pinned) == 0u) {
+    if (!is_clean_ack && (eff_probed & pinned & ~next_bh) == 0u) {
         if (loss_pinned_mask)
             *loss_pinned_mask = pinned;
         return r->nonuniform;
     }
 
-    uint32_t locked_mask = 0u;
+    uint32_t locked_mask = next_bh;
     bool changed = false;
     for (uint32_t i = 0u; i < n; i++) {
+        if (((next_bh >> i) & 1u) != 0u)
+            continue;
         bool is_pinned = (((pinned >> i) & 1u) != 0u);
-        bool is_probed = (((probed_mask >> i) & 1u) != 0u);
+        bool is_probed = (((eff_probed >> i) & 1u) != 0u);
         bool can_step = is_pinned ? is_probed : is_clean_ack;
         if (!can_step && r->q_w[i] < target_q[i]) {
             locked_mask |= (1u << i);
@@ -807,17 +876,30 @@ static inline bool swrr_ring_update(swrr_ring_t *r, uint32_t ecn_hot_mask, uint3
             if (r->q_w[i] <= target_q[i])
                 below_mask |= (1u << i);
         }
-        uint32_t unprobed_pinned = pinned & locked_mask;
+        uint32_t unprobed_pinned = (pinned & locked_mask) | next_bh;
         swrr_ring_renorm_q(r, below_mask, pinned | locked_mask, pinned, unprobed_pinned);
         swrr_ring_sync_from_q(r, false);
     }
     for (uint32_t i = 0u; i < n; i++) {
-        if (r->q_w[i] >= target_q[i])
+        if (((next_bh >> i) & 1u) == 0u && r->q_w[i] >= target_q[i])
             pinned &= ~(1u << i);
     }
     if (loss_pinned_mask)
         *loss_pinned_mask = pinned;
     return r->nonuniform;
+}
+
+static inline bool swrr_ring_update_ex(swrr_ring_t *r, uint32_t ecn_hot_mask, uint32_t loss_hot_mask, uint32_t *loss_pinned_mask,
+                                       uint32_t probed_mask, uint32_t blackhole_mask, bool is_clean_ack)
+{
+    return swrr_ring_update_delay(r, ecn_hot_mask, 0u, loss_hot_mask, loss_pinned_mask, probed_mask, blackhole_mask, is_clean_ack);
+}
+
+static inline bool swrr_ring_update(swrr_ring_t *r, uint32_t ecn_hot_mask, uint32_t loss_hot_mask, uint32_t *loss_pinned_mask,
+                                    uint32_t probed_mask, bool is_clean_ack)
+{
+    uint32_t bh = r ? r->blackhole_mask : 0u;
+    return swrr_ring_update_ex(r, ecn_hot_mask, loss_hot_mask, loss_pinned_mask, probed_mask, bh, is_clean_ack);
 }
 
 /*
@@ -847,10 +929,17 @@ typedef struct {
     uint64_t min_rtt_stamp_ns;
     uint64_t srtt_ns;
     uint64_t target_qdelay_ns;
+    uint64_t prev_qdelay_ns;
+    uint64_t prev_qdelay_stamp_ns;
+    double qdelay_vel;
     double ecn_alpha;
     double cong_level;
+    double delay_cong_level;
     double cut_sev;
     uint32_t fast_rec_steps;
+    bool has_prev_qdelay;
+    bool has_prior_cut;
+    bool auto_target_qdelay;
 } harq_pacer_t;
 
 static inline void harq_pacer_init(harq_pacer_t *p, uint64_t init_cwnd, uint64_t min_cwnd, uint64_t max_cwnd, uint64_t min_rate_Bps,
@@ -892,10 +981,24 @@ static inline void harq_pacer_init(harq_pacer_t *p, uint64_t init_cwnd, uint64_t
     p->min_rtt_stamp_ns = now_ns;
     p->srtt_ns = 0u;
     p->target_qdelay_ns = target_qdelay_ns;
+    p->prev_qdelay_ns = 0u;
+    p->prev_qdelay_stamp_ns = 0u;
+    p->qdelay_vel = 0.0;
     p->ecn_alpha = 0.0;
     p->cong_level = 0.0;
+    p->delay_cong_level = 0.0;
     p->cut_sev = 0.0;
     p->fast_rec_steps = 0u;
+    p->has_prev_qdelay = false;
+    p->has_prior_cut = false;
+    p->auto_target_qdelay = false;
+}
+
+static inline double harq_pacer_effective_cong(const harq_pacer_t *p)
+{
+    if (!p)
+        return 0.0;
+    return (p->cong_level > p->delay_cong_level) ? p->cong_level : p->delay_cong_level;
 }
 
 static inline uint64_t harq_pacer_budget(harq_pacer_t *p, uint64_t inflight_bytes, uint64_t now_ns)
@@ -928,9 +1031,10 @@ static inline void harq_pacer_consume(harq_pacer_t *p, uint64_t sent_bytes)
     p->tokens_bytes = (sb >= p->tokens_bytes) ? 0.0 : (p->tokens_bytes - sb);
 }
 
-/* DCQCN-style ECN/delay reaction point with 1-RTT cut cooldown and 5-step R_T midpoint recovery */
-static inline bool harq_pacer_on_ack_at(harq_pacer_t *p, uint64_t acked_bytes, uint64_t rtt_ns, uint32_t rx_pkts,
-                                        uint32_t ecn_ce_pkts, uint64_t now_ns)
+/* DCQCN-style ECN/delay reaction point with cross-port correlation and non-ECN incast parity clamping */
+static inline bool harq_pacer_on_ack_core(harq_pacer_t *p, uint64_t acked_bytes, uint64_t rtt_ns, uint32_t rx_pkts,
+                                          uint32_t ecn_ce_pkts, bool mp_delay_mode, bool localized_ecmp_delay,
+                                          bool global_bottleneck_loss, uint64_t now_ns)
 {
     if (!p)
         return false;
@@ -943,6 +1047,19 @@ static inline bool harq_pacer_on_ack_at(harq_pacer_t *p, uint64_t acked_bytes, u
             p->min_rtt_stamp_ns = stamp_now;
         }
         p->srtt_ns = (p->srtt_ns == 0u) ? rtt_ns : ((7u * p->srtt_ns + rtt_ns) / 8u);
+        if (p->auto_target_qdelay && p->min_rtt_ns > 0u) {
+            uint64_t adapt_qd = 2u * p->min_rtt_ns;
+            if (p->max_rate_Bps > 0u) {
+                uint64_t ser_floor_ns = (393216ULL * 1000000000ULL) / p->max_rate_Bps;
+                if (ser_floor_ns > adapt_qd)
+                    adapt_qd = ser_floor_ns;
+            }
+            if (adapt_qd < 350000ULL)
+                adapt_qd = 350000ULL;
+            if (adapt_qd > 2500000ULL)
+                adapt_qd = 2500000ULL;
+            p->target_qdelay_ns = adapt_qd;
+        }
     }
 
     double ecn_frac = 0.0;
@@ -962,32 +1079,115 @@ static inline bool harq_pacer_on_ack_at(harq_pacer_t *p, uint64_t acked_bytes, u
         p->cong_level = 0.60 * p->cong_level + 0.40 * sev_ecn;
         if (p->cong_level > 1.0)
             p->cong_level = 1.0;
-    } else {
+    } else if (acked_bytes > 0u || rtt_ns > 0u) {
         p->cong_level *= 0.75;
         if (p->cong_level < 1e-3)
             p->cong_level = 0.0;
     }
-
-    uint64_t qdelay_ns = (rtt_ns > p->min_rtt_ns && p->min_rtt_ns > 0u) ? (rtt_ns - p->min_rtt_ns) : 0u;
-    bool delay_cong = (p->target_qdelay_ns > 0u && qdelay_ns > p->target_qdelay_ns);
 
     uint64_t cooldown_ns = (p->srtt_ns > 0u) ? p->srtt_ns : 50000ULL;
     if (cooldown_ns < 20000ULL)
         cooldown_ns = 20000ULL;
     if (cooldown_ns > 5000000ULL)
         cooldown_ns = 5000000ULL;
+    bool in_cooldown = (now_ns > 0u && p->last_cut_ns > 0u && now_ns >= p->last_cut_ns && (now_ns - p->last_cut_ns) < cooldown_ns);
+
+    uint64_t qdelay_ns = (rtt_ns > p->min_rtt_ns && p->min_rtt_ns > 0u) ? (rtt_ns - p->min_rtt_ns) : 0u;
+    bool raw_delay_cong = (p->target_qdelay_ns > 0u && qdelay_ns > p->target_qdelay_ns);
+    bool standing_overflow =
+        (mp_delay_mode && global_bottleneck_loss && p->target_qdelay_ns > 0u && rtt_ns > 2u * p->target_qdelay_ns);
+    bool ignore_loc_delay = (mp_delay_mode && localized_ecmp_delay && ecn_ce_pkts == 0u);
+    /* localized ECMP delay is resolved by SWRR port deflection without cutting aggregate rate */
+    bool delay_cong = (raw_delay_cong || standing_overflow) && !ignore_loc_delay;
+
+    /* track dimensionless Swift/TIMELY delay gradient d_dot = dqdelay / dt = (R_in - C) / C */
+    bool draining_sample = false;
+    if (rtt_ns > 0u && !ignore_loc_delay) {
+        bool long_idle = (now_ns > 0u && p->prev_qdelay_stamp_ns > 0u && now_ns > p->prev_qdelay_stamp_ns &&
+                          (now_ns - p->prev_qdelay_stamp_ns) > 8u * cooldown_ns);
+        if (!p->has_prev_qdelay || long_idle) {
+            double ref_dt =
+                (p->srtt_ns > 0u) ? (double)p->srtt_ns : ((p->target_qdelay_ns > 0u) ? (double)p->target_qdelay_ns : 50000.0);
+            p->qdelay_vel = (double)qdelay_ns / ref_dt;
+            if (p->qdelay_vel > 2.0)
+                p->qdelay_vel = 2.0;
+            p->prev_qdelay_ns = qdelay_ns;
+            p->prev_qdelay_stamp_ns = now_ns;
+            p->has_prev_qdelay = true;
+        } else if (now_ns == 0u || p->prev_qdelay_stamp_ns == 0u || now_ns >= p->prev_qdelay_stamp_ns + 1000ULL) {
+            draining_sample = (qdelay_ns < p->prev_qdelay_ns);
+            double dt_ns = (now_ns > p->prev_qdelay_stamp_ns && p->prev_qdelay_stamp_ns > 0u)
+                               ? (double)(now_ns - p->prev_qdelay_stamp_ns)
+                               : ((p->srtt_ns > 0u) ? (double)p->srtt_ns : 50000.0);
+            double inst_ddot = ((double)qdelay_ns - (double)p->prev_qdelay_ns) / dt_ns;
+            if (inst_ddot < -2.0)
+                inst_ddot = -2.0;
+            if (inst_ddot > 2.0)
+                inst_ddot = 2.0;
+            /* ignore positive slope from pre-cut packets still draining out during 1-RTT cooldown */
+            if (!in_cooldown || inst_ddot < 0.0)
+                p->qdelay_vel = 0.50 * p->qdelay_vel + 0.50 * inst_ddot;
+            p->prev_qdelay_ns = qdelay_ns;
+            p->prev_qdelay_stamp_ns = now_ns;
+        } else {
+            draining_sample = (qdelay_ns < p->prev_qdelay_ns);
+        }
+        if (!raw_delay_cong && !standing_overflow && ecn_ce_pkts == 0u)
+            p->has_prior_cut = false;
+    }
+
+    bool hold_draining = false;
+    if (mp_delay_mode && delay_cong && ecn_ce_pkts == 0u && !standing_overflow && rtt_ns > 0u && p->has_prior_cut &&
+        draining_sample && p->qdelay_vel <= -0.02) {
+        hold_draining = true;
+    }
+
+    if (mp_delay_mode) {
+        if (ignore_loc_delay) {
+            p->delay_cong_level = 0.0;
+        } else if (hold_draining && !global_bottleneck_loss) {
+            p->delay_cong_level *= 0.85;
+            if (p->delay_cong_level < 1e-3)
+                p->delay_cong_level = 0.0;
+        } else if (delay_cong && (global_bottleneck_loss || qdelay_ns > 2u * p->target_qdelay_ns)) {
+            double sev_clamp = (raw_delay_cong && rtt_ns > 0u) ? ((double)(qdelay_ns - p->target_qdelay_ns) / (double)rtt_ns) : 0.0;
+            if (sev_clamp < 0.05)
+                sev_clamp = 0.05;
+            if (sev_clamp > 0.85)
+                sev_clamp = 0.85;
+            if (global_bottleneck_loss && sev_clamp < 0.70)
+                sev_clamp = 0.70;
+            p->delay_cong_level = 0.35 * p->delay_cong_level + 0.65 * sev_clamp;
+            if (global_bottleneck_loss && p->delay_cong_level < 0.55)
+                p->delay_cong_level = 0.55;
+            if (p->delay_cong_level > 1.0)
+                p->delay_cong_level = 1.0;
+        } else if (!(rtt_ns == 0u && global_bottleneck_loss && p->delay_cong_level > 0.0)) {
+            p->delay_cong_level *= 0.75;
+            if (p->delay_cong_level < 1e-3)
+                p->delay_cong_level = 0.0;
+        }
+    }
+
+    /* hold cwnd and rate steady while a post-burst queue is actively draining (d_dot < 0) */
+    if (hold_draining)
+        return false;
 
     if (ecn_ce_pkts > 0u || delay_cong) {
         double sev_ecn = (ecn_ce_pkts > 0u) ? ((ecn_frac > p->ecn_alpha) ? ecn_frac : p->ecn_alpha) : 0.0;
-        double sev_del = (delay_cong && rtt_ns > 0u) ? ((double)(qdelay_ns - p->target_qdelay_ns) / (double)rtt_ns) : 0.0;
+        double sev_del = (raw_delay_cong && rtt_ns > 0u) ? ((double)(qdelay_ns - p->target_qdelay_ns) / (double)rtt_ns) : 0.0;
+        if (mp_delay_mode && !in_cooldown && delay_cong && p->qdelay_vel > 0.0) {
+            double v_boost = (p->qdelay_vel > 1.0) ? 1.0 : p->qdelay_vel;
+            sev_del *= (1.0 + 0.35 * v_boost);
+        }
+        if (mp_delay_mode && delay_cong && global_bottleneck_loss && sev_del < 0.40)
+            sev_del = 0.40;
         double sev = (sev_ecn > sev_del) ? sev_ecn : sev_del;
         if (sev < 0.05)
             sev = 0.05;
         if (sev > 0.80)
             sev = 0.80;
 
-        bool in_cooldown =
-            (now_ns > 0u && p->last_cut_ns > 0u && now_ns >= p->last_cut_ns && (now_ns - p->last_cut_ns) < cooldown_ns);
         double factor = 1.0 - 0.5 * sev;
         if (in_cooldown) {
             if (sev <= p->cut_sev + 0.05)
@@ -1003,6 +1203,8 @@ static inline bool harq_pacer_on_ack_at(harq_pacer_t *p, uint64_t acked_bytes, u
             p->last_cut_ns = now_ns;
             p->last_rec_ns = now_ns;
             p->cut_sev = sev;
+            p->has_prior_cut = true;
+            p->qdelay_vel = 0.0;
         }
 
         uint64_t next_cwnd = (uint64_t)((double)p->cwnd_bytes * factor + 0.5);
@@ -1019,6 +1221,9 @@ static inline bool harq_pacer_on_ack_at(harq_pacer_t *p, uint64_t acked_bytes, u
             p->tokens_bytes = (double)p->cwnd_bytes;
         return true;
     }
+
+    if (acked_bytes == 0u)
+        return false;
 
     if (p->cwnd_bytes >= p->target_cwnd_bytes) {
         uint64_t cwnd_inc = acked_bytes / 8u;
@@ -1063,6 +1268,58 @@ static inline bool harq_pacer_on_ack_at(harq_pacer_t *p, uint64_t acked_bytes, u
         }
     }
     return false;
+}
+
+static inline bool harq_pacer_on_ack_mp(harq_pacer_t *p, uint64_t acked_bytes, uint64_t rtt_ns, uint32_t rx_pkts,
+                                        uint32_t ecn_ce_pkts, bool localized_ecmp_delay, bool global_bottleneck_loss,
+                                        uint64_t now_ns)
+{
+    return harq_pacer_on_ack_core(p, acked_bytes, rtt_ns, rx_pkts, ecn_ce_pkts, true, localized_ecmp_delay, global_bottleneck_loss,
+                                  now_ns);
+}
+
+/* rate/cwnd backoff when repeated recovery rounds make zero RX progress under bottleneck loss (e.g. non-ECN UC) */
+static inline bool harq_pacer_on_stall_loss(harq_pacer_t *p, uint64_t now_ns)
+{
+    if (!p)
+        return false;
+    uint64_t cooldown_ns = (p->srtt_ns > 0u) ? p->srtt_ns : 50000ULL;
+    if (cooldown_ns < 20000ULL)
+        cooldown_ns = 20000ULL;
+    if (cooldown_ns > 5000000ULL)
+        cooldown_ns = 5000000ULL;
+    if (now_ns > 0u && p->last_cut_ns > 0u && now_ns >= p->last_cut_ns && (now_ns - p->last_cut_ns) < cooldown_ns)
+        return false;
+
+    p->target_rate_Bps = p->rate_Bps;
+    p->target_cwnd_bytes = p->cwnd_bytes;
+    p->fast_rec_steps = 0u;
+    p->rec_acked_bytes = 0u;
+    p->last_cut_ns = now_ns;
+    p->last_rec_ns = now_ns;
+    p->cut_sev = 0.50;
+    p->has_prior_cut = true;
+    p->qdelay_vel = 0.0;
+
+    uint64_t next_cwnd = (p->cwnd_bytes * 3u) / 4u;
+    if (next_cwnd < p->min_cwnd_bytes)
+        next_cwnd = p->min_cwnd_bytes;
+    p->cwnd_bytes = next_cwnd;
+
+    uint64_t next_rate = (p->rate_Bps * 3u) / 4u;
+    if (next_rate < p->min_rate_Bps)
+        next_rate = p->min_rate_Bps;
+    p->rate_Bps = next_rate;
+
+    if (p->tokens_bytes > (double)p->cwnd_bytes)
+        p->tokens_bytes = (double)p->cwnd_bytes;
+    return true;
+}
+
+static inline bool harq_pacer_on_ack_at(harq_pacer_t *p, uint64_t acked_bytes, uint64_t rtt_ns, uint32_t rx_pkts,
+                                        uint32_t ecn_ce_pkts, uint64_t now_ns)
+{
+    return harq_pacer_on_ack_core(p, acked_bytes, rtt_ns, rx_pkts, ecn_ce_pkts, false, false, false, now_ns);
 }
 
 static inline bool harq_pacer_on_ack(harq_pacer_t *p, uint64_t acked_bytes, uint64_t rtt_ns, uint32_t rx_pkts, uint32_t ecn_ce_pkts)

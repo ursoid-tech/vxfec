@@ -466,12 +466,26 @@ void vxf_init_send_comm_pacer(vxfec_send_comm_t *sc, uint64_t now_ns)
     if (min_rate_Bps > max_rate_Bps / 4u)
         min_rate_Bps = (max_rate_Bps >= 4u) ? (max_rate_Bps / 4u) : 1u;
 
-    uint64_t target_qdelay_ns = 2500000ULL;
+    uint64_t target_qdelay_ns = 1000000ULL;
     int64_t qd_us = atomic_load_explicit(&vxf_cfg_target_qdelay_us, memory_order_relaxed);
-    if (qd_us >= 0)
+    if (qd_us >= 0) {
         target_qdelay_ns = (qd_us > 0) ? ((uint64_t)qd_us * 1000ULL) : 0ULL;
+    } else {
+        uint64_t adapt_qd = (vxf_sim_delay_ns() == 0u && sc->hs_rtt_ns > 0u) ? (2u * sc->hs_rtt_ns) : 1000000ULL;
+        if (max_rate_Bps > 0u) {
+            uint64_t ser_floor_ns = (393216ULL * 1000000000ULL) / max_rate_Bps;
+            if (ser_floor_ns > adapt_qd)
+                adapt_qd = ser_floor_ns;
+        }
+        if (adapt_qd < 350000ULL)
+            adapt_qd = 350000ULL;
+        if (adapt_qd > 2500000ULL)
+            adapt_qd = 2500000ULL;
+        target_qdelay_ns = adapt_qd;
+    }
 
     harq_pacer_init(&sc->pacer, init_cwnd, 32ULL * 1024ULL, max_cwnd, min_rate_Bps, max_rate_Bps, target_qdelay_ns, now_ns);
+    sc->pacer.auto_target_qdelay = (qd_us < 0);
     if (!is_ibv && !has_cwnd_ovr && rmem > 0u && rmem < 2u * 1024u * 1024u && max_rate_Bps < 2000000000ULL) {
         uint32_t eff_socks = (sc->num_ports > 0u) ? ((sc->num_ports < 4u) ? sc->num_ports : 4u) : 1u;
         uint64_t rmem_cwnd = (uint64_t)(rmem / 2u) * eff_socks;
@@ -505,6 +519,21 @@ void vxf_init_send_comm_pacer(vxfec_send_comm_t *sc, uint64_t now_ns)
     uint64_t spray_seed = sc->hello.conn_id ^ ((uint64_t)sc->cookie << 32u) ^ (uintptr_t)sc;
     swrr_ring_init(&sc->swrr_ring, sc->num_ports, spray_seed);
     sc->loss_evicted_mask = 0u;
+    sc->blackhole_mask = 0u;
+    sc->last_delay_port_mask = 0u;
+    sc->last_active_port_mask = 0u;
+    sc->bh_probe_cursor = 0u;
+    sc->bh_probe_gen_seq = 0u;
+    memset(sc->port_bh_since_seq, 0, sizeof(sc->port_bh_since_seq));
+    memset(sc->port_dead_seq, 0, sizeof(sc->port_dead_seq));
+    memset(sc->port_revive_seq, 0, sizeof(sc->port_revive_seq));
+    memset(sc->port_dead_streak, 0, sizeof(sc->port_dead_streak));
+    memset(sc->retired_done_seq, 0, sizeof(sc->retired_done_seq));
+    memset(sc->retired_delay_mask, 0, sizeof(sc->retired_delay_mask));
+    sc->ewma_hist_base = 0.0;
+    sc->ewma_hist_head = 0u;
+    sc->ewma_hist_cnt = 0u;
+    memset(sc->ewma_hist, 0, sizeof(sc->ewma_hist));
     sc->tail_port_cursor = 0u;
     sc->abort_port_cursor = 0u;
     sc->has_nonuniform_weights = false;
@@ -925,7 +954,8 @@ static uint32_t tx_pick_tail_port(vxfec_send_comm_t *comm)
     if (n <= 1u)
         return 0u;
     const uint32_t start = comm->tail_port_cursor % n;
-    if (!comm->has_nonuniform_weights && comm->loss_evicted_mask == 0u) {
+    const uint32_t skip_mask = comm->loss_evicted_mask | comm->blackhole_mask;
+    if (!comm->has_nonuniform_weights && skip_mask == 0u) {
         comm->tail_port_cursor = (start + 1u < n) ? (start + 1u) : 0u;
         return comm->swrr_ring.perm[start];
     }
@@ -935,7 +965,7 @@ static uint32_t tx_pick_tail_port(vxfec_send_comm_t *comm)
     for (uint32_t k = 0u; k < n; k++) {
         uint32_t slot = (start + k) % n;
         uint32_t p = comm->swrr_ring.perm[slot];
-        bool evicted = (p < 32u) && (((comm->loss_evicted_mask >> p) & 1u) != 0u);
+        bool evicted = (p < 32u) && (((skip_mask >> p) & 1u) != 0u);
         if (!evicted && comm->swrr_ring.w[p] >= unif_w) {
             comm->tail_port_cursor = (slot + 1u < n) ? (slot + 1u) : 0u;
             return p;
@@ -1152,25 +1182,133 @@ static uint32_t tx_sys_batch_cap(vxfec_tx_slot_t *req, uint32_t remaining, bool 
 #ifdef UDP_SEGMENT
     vxfec_send_comm_t *comm = req->comm;
     vxfec_tx_udp_batch_t *ub = comm->tx_udp;
-    if (remaining <= VXFEC_UDP_TX_BATCH || is_retx || reorder || comm->ibv_ep || !ub || ub->gso_disabled || !ub->gso_datagrams ||
-        comm->has_nonuniform_weights || !comm->num_ports || VXFEC_UDP_TX_BATCH % comm->num_ports)
-        return VXFEC_UDP_TX_BATCH;
+    if (remaining <= VXFEC_UDP_TX_BATCH || req->sym_T >= 4096u || is_retx || reorder || comm->ibv_ep || !ub || ub->gso_disabled ||
+        !ub->gso_datagrams || comm->has_nonuniform_weights || !comm->num_ports || VXFEC_UDP_TX_BATCH % comm->num_ports)
+        return VXFEC_SYS_SUBBATCH_PKTS;
 #if VXFEC_ENABLE_SIM
     if (atomic_load_explicit(&vxf_sim_active, memory_order_relaxed) || req->parent->paired_fault_epoch)
-        return VXFEC_UDP_TX_BATCH;
+        return VXFEC_SYS_SUBBATCH_PKTS;
 #endif
     if (ub->capacity < VXFEC_UDP_SYS_TX_BATCH) {
         vxfec_tx_udp_batch_t *wide = alloc_tx_udp_batch(VXFEC_UDP_SYS_TX_BATCH);
         if (!wide)
-            return VXFEC_UDP_TX_BATCH;
+            return VXFEC_SYS_SUBBATCH_PKTS;
         wide->gso_datagrams = ub->gso_datagrams;
         comm->tx_udp = wide;
         free(ub);
     }
     return VXFEC_UDP_SYS_TX_BATCH;
 #else
-    return VXFEC_UDP_TX_BATCH;
+    (void)req;
+    (void)remaining;
+    (void)is_retx;
+    (void)reorder;
+    return VXFEC_SYS_SUBBATCH_PKTS;
 #endif
+}
+
+static void tx_record_repair_posts(vxfec_tx_slot_t *req, uint32_t qp, uint32_t sent, uint32_t lkey, uint32_t gpu_lkey);
+
+/* emit a stateless header-only path probe on an evicted port to detect link recovery without touching symbol state */
+static void tx_maybe_send_bh_probe_ex(vxfec_send_comm_t *comm, vxfec_tx_slot_t *req, bool force, uint64_t now_ns)
+{
+    if (!comm || comm->blackhole_mask == 0u || comm->num_ports <= 1u || (comm->features & VXFEC_HELLO_PATH_PROBE) == 0u)
+        return;
+    if (!force) {
+        if (!req || req->bh_probe_sent)
+            return;
+        req->bh_probe_sent = true;
+    }
+
+    uint32_t bh_cnt = (uint32_t)__builtin_popcount(comm->blackhole_mask);
+    uint32_t gseq = ++comm->bh_probe_gen_seq;
+    if (!force && bh_cnt < 4u && (gseq & 3u) != 0u)
+        return;
+
+    uint32_t n = comm->num_ports;
+    uint32_t start = comm->bh_probe_cursor % n;
+    uint32_t bp = n;
+    for (uint32_t k = 0u; k < n; k++) {
+        uint32_t cand = (start + k) % n;
+        if (cand < 32u && ((comm->blackhole_mask >> cand) & 1u) != 0u) {
+            bp = cand;
+            comm->bh_probe_cursor = cand + 1u;
+            break;
+        }
+    }
+    if (bp >= n)
+        return;
+
+    uint32_t ibv_num_qps = (comm->ibv_ep != NULL) ? vxfec_ibv_ep_num_qps(comm->ibv_ep) : 0u;
+    if (ibv_num_qps == 0u && comm->ibv_ep != NULL)
+        ibv_num_qps = 1u;
+    uint32_t dq = comm->ibv_ep ? (bp % ibv_num_qps) : bp;
+
+    if (comm->port_bh_epoch[bp] == 0u) {
+        if (++comm->next_bh_epoch == 0u)
+            comm->next_bh_epoch = 1u;
+        comm->port_bh_epoch[bp] = comm->next_bh_epoch;
+    }
+    comm->last_bh_probe_ns = (now_ns > 0u) ? now_ns : mono_ns();
+    vxfec_wire_hdr_t whdr = {
+        .magic = VXFEC_NET_MAGIC,
+        .cookie = comm->cookie,
+        .pkt_type = PKT_PATH_PROBE,
+        .flags = 0u,
+        .sym_len = 0u,
+        .msg_seq = comm->port_bh_epoch[bp],
+        .tag_seq = 0u,
+        .tag = 0u,
+        .total_bytes = 0u,
+        .K = 0u,
+        .sym_T = 0u,
+        .srtt_us = tx_srtt_us(comm),
+        .esi = bp,
+    };
+
+    if (vxf_sim_should_drop_port_data_ex(bp, (uint32_t)sizeof(whdr), vxf_sim_has_local_rx_cookie(comm->cookie)))
+        return;
+
+    /* never RDMA_WRITE recovery probes into application buffers or couple them to symbol completion */
+    if (comm->ibv_ep && !comm->ibv_failed) {
+        if (vxfec_ibv_ep_has_error(comm->ibv_ep))
+            return;
+        (void)vxfec_ibv_ep_send_pkt(comm->ibv_ep, dq, &whdr, (uint32_t)sizeof(whdr), NULL, 0u, 0u);
+        return;
+    }
+
+    if (comm->fds[bp] < 0)
+        return;
+    struct iovec iov = {.iov_base = &whdr, .iov_len = sizeof(whdr)};
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    if (!comm->data_connected) {
+        msg.msg_name = &comm->peer_data[bp];
+        msg.msg_namelen = sizeof(comm->peer_data[bp]);
+    }
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    if (sendmsg(comm->fds[bp], &msg, MSG_DONTWAIT) >= 0)
+        atomic_fetch_add_explicit(&vxf_st_tx_udp_payload_pkts, 1u, memory_order_relaxed);
+}
+
+static inline void tx_maybe_send_bh_probe(vxfec_tx_slot_t *req, uint64_t now_ns)
+{
+    if (req)
+        tx_maybe_send_bh_probe_ex(req->comm, req, false, now_ns);
+}
+
+static inline uint32_t tx_pick_ack_batch_idx(const vxfec_send_comm_t *comm, const uint8_t *pkt_ports, uint32_t n_valid)
+{
+    if (n_valid <= 1u || !comm || !comm->has_nonuniform_weights)
+        return (n_valid > 0u) ? (n_valid - 1u) : 0u;
+    uint32_t avoid = comm->loss_evicted_mask | comm->blackhole_mask;
+    for (uint32_t k = n_valid; k > 0u; k--) {
+        uint8_t p = pkt_ports[k - 1u];
+        if (p >= 32u || ((avoid >> p) & 1u) == 0u)
+            return k - 1u;
+    }
+    return n_valid - 1u;
 }
 
 static bool tx_spray_sys_range(vxfec_tx_slot_t *req, uint32_t base_esi, const uint32_t *esis, uint32_t count, bool is_retx,
@@ -1194,6 +1332,7 @@ static bool tx_spray_sys_range(vxfec_tx_slot_t *req, uint32_t base_esi, const ui
         uint32_t cap = tx_sys_batch_cap(req, count - idx, is_retx, reorder);
         uint32_t batch = count - idx > cap ? cap : count - idx;
         bool is_last_batch = (idx + batch == count);
+        const uint8_t batch_flags = base_flags | ((!is_retx && batch <= VXFEC_SYS_SUBBATCH_PKTS) ? WIRE_FLAG_SUBBATCH64 : 0u);
         uint32_t port_cnt[VXFEC_MAX_PORTS] = {0};
         uint32_t order[VXFEC_UDP_TX_BATCH];
         uint8_t pkt_ports[VXFEC_UDP_SYS_TX_BATCH];
@@ -1229,11 +1368,6 @@ static bool tx_spray_sys_range(vxfec_tx_slot_t *req, uint32_t base_esi, const ui
             uint32_t pos = idx + (reorder ? order[b] : b);
             uint32_t e = esis ? esis[pos] : base_esi + pos;
             uint32_t p = swrr_ring_next(&comm->swrr_ring);
-            if (vxf_sim_should_drop_port_data(p)) {
-                req->ack_probe_tx_ns = 0u;
-                continue;
-            }
-
             size_t off = (size_t)e * req->sym_T;
             size_t rem = (off < req->total_bytes) ? (req->total_bytes - off) : 0u;
             uint16_t valid_len = (uint16_t)((rem > req->sym_T) ? req->sym_T : rem);
@@ -1243,6 +1377,16 @@ static bool tx_spray_sys_range(vxfec_tx_slot_t *req, uint32_t base_esi, const ui
                 continue;
             }
 #endif
+            uint32_t wire_bytes = (uint32_t)(ibv_use_rdma ? valid_len : (hdr_len + valid_len));
+            if (vxf_sim_should_drop_port_data_ex(p, wire_bytes, vxf_sim_has_local_rx_cookie(comm->cookie))) {
+                if (vxf_sim_asym_enabled() && req->total_bytes > 0u) {
+                    uint32_t dq = comm->ibv_ep ? (p % ibv_num_qps) : p;
+                    if (dq < VXFEC_MAX_PORTS && req->tx_qp_pkts[dq] < UINT16_MAX)
+                        req->tx_qp_pkts[dq]++;
+                }
+                req->ack_probe_tx_ns = 0u;
+                continue;
+            }
 
             if (comm->ibv_ep) {
                 if (vxfec_ibv_ep_has_error(comm->ibv_ep)) {
@@ -1288,7 +1432,7 @@ static bool tx_spray_sys_range(vxfec_tx_slot_t *req, uint32_t base_esi, const ui
                     .magic = VXFEC_NET_MAGIC,
                     .cookie = comm->cookie,
                     .pkt_type = PKT_DATA,
-                    .flags = base_flags,
+                    .flags = batch_flags,
                     .sym_len = valid_len,
                     .msg_seq = req->msg_seq,
                     .tag_seq = req->tag_seq,
@@ -1368,7 +1512,7 @@ static bool tx_spray_sys_range(vxfec_tx_slot_t *req, uint32_t base_esi, const ui
                 .magic = VXFEC_NET_MAGIC,
                 .cookie = comm->cookie,
                 .pkt_type = PKT_DATA,
-                .flags = base_flags,
+                .flags = batch_flags,
                 .sym_len = valid_len,
                 .msg_seq = req->msg_seq,
                 .tag_seq = req->tag_seq,
@@ -1449,7 +1593,8 @@ static bool tx_spray_sys_range(vxfec_tx_slot_t *req, uint32_t base_esi, const ui
         }
 
         if (need_ack_last && is_last_batch && n_valid > 0u) {
-            ub->hdrs[n_valid - 1u].base.flags |= WIRE_FLAG_NEED_ACK;
+            uint32_t ack_idx = tx_pick_ack_batch_idx(comm, pkt_ports, n_valid);
+            ub->hdrs[ack_idx].base.flags |= WIRE_FLAG_NEED_ACK;
             if (!is_retx && !req->retx_or_ir_sent && req->ack_probe_tx_ns == 0u)
                 req->ack_probe_tx_ns = now_ns;
         }
@@ -1466,14 +1611,24 @@ static bool tx_spray_sys_range(vxfec_tx_slot_t *req, uint32_t base_esi, const ui
     return true;
 }
 
-static bool tx_alloc_rx_rep_slot(vxfec_send_comm_t *comm, vxfec_tx_slot_t *req, uint64_t now_ns, uint8_t *out_slot)
+static bool tx_alloc_rx_rep_slot_for_qp(vxfec_send_comm_t *comm, vxfec_tx_slot_t *req, uint32_t qp, uint32_t num_qps,
+                                        uint64_t now_ns, uint8_t *out_slot)
 {
     uint32_t limit = (req->rdma_rep_slots <= 256u) ? (uint32_t)req->rdma_rep_slots : 256u;
     if (limit == 0u || comm->rx_rep_inflight >= limit)
         return false;
+    uint32_t stride = (num_qps > 0u) ? num_qps : 1u;
+    uint32_t target_qp = qp % stride;
+    if (target_qp >= limit)
+        return false;
     uint32_t start = comm->rx_rep_ring_cursor % limit;
-    for (uint32_t step = 0u; step < limit; step++) {
-        uint32_t cand = (start + step) % limit;
+    uint32_t rem = start % stride;
+    uint32_t first = start + ((target_qp >= rem) ? (target_qp - rem) : (stride - rem + target_qp));
+    if (first >= limit)
+        first = target_qp;
+    uint32_t n_cands = (limit - 1u - target_qp) / stride + 1u;
+    uint32_t cand = first;
+    for (uint32_t step = 0u; step < n_cands; step++) {
         uint32_t w = cand >> 6u;
         uint64_t bit = 1ULL << (cand & 63u);
         if ((comm->rx_rep_slot_mask[w] & bit) == 0ULL && now_ns >= comm->rx_rep_ready_ns[cand]) {
@@ -1485,8 +1640,17 @@ static bool tx_alloc_rx_rep_slot(vxfec_send_comm_t *comm, vxfec_tx_slot_t *req, 
             *out_slot = (uint8_t)cand;
             return true;
         }
+        cand += stride;
+        if (cand >= limit)
+            cand = target_qp;
     }
     return false;
+}
+
+static inline __attribute__((unused)) bool tx_alloc_rx_rep_slot(vxfec_send_comm_t *comm, vxfec_tx_slot_t *req, uint64_t now_ns,
+                                                                uint8_t *out_slot)
+{
+    return tx_alloc_rx_rep_slot_for_qp(comm, req, 0u, 1u, now_ns, out_slot);
 }
 
 static void tx_record_repair_posts(vxfec_tx_slot_t *req, uint32_t qp, uint32_t sent, uint32_t lkey, uint32_t gpu_lkey)
@@ -1558,9 +1722,16 @@ static bool tx_spray_repair_batch(vxfec_tx_slot_t *req, uint8_t flags, const uin
             comm->ibv_rep_cursor = 0u;
         }
 
+        uint32_t rep_wire_bytes =
+            (uint32_t)((can_rdma_rep && (rep_lkey != 0u || use_rep_mr)) ? req->sym_T : (hdr_len + req->sym_T));
         for (uint32_t b = 0; b < batch; b++) {
             uint32_t p = swrr_ring_next(&comm->swrr_ring);
-            if (vxf_sim_should_drop_port_data(p)) {
+            if (vxf_sim_should_drop_port_data_ex(p, rep_wire_bytes, vxf_sim_has_local_rx_cookie(comm->cookie))) {
+                if (vxf_sim_asym_enabled() && req->total_bytes > 0u) {
+                    uint32_t dq = comm->ibv_ep ? (p % ibv_num_qps) : p;
+                    if (dq < VXFEC_MAX_PORTS && req->tx_qp_pkts[dq] < UINT16_MAX)
+                        req->tx_qp_pkts[dq]++;
+                }
                 req->ack_probe_tx_ns = 0u;
                 continue;
             }
@@ -1614,8 +1785,8 @@ static bool tx_spray_repair_batch(vxfec_tx_slot_t *req, uint8_t flags, const uin
                 uint8_t rx_rslot = 0u;
                 if (can_rdma_rep && eff_lkey != 0u && e >= req->K && (e - req->K) < 64u &&
                     (flags != WIRE_FLAG_RS_CAUCHY8 || e < VXFEC_RS8_MAX_SHARDS) &&
-                    tx_alloc_rx_rep_slot(comm, req, now_ns, &rx_rslot)) {
-                    uint32_t rq = (uint32_t)rx_rslot % ibv_num_qps;
+                    tx_alloc_rx_rep_slot_for_qp(comm, req, q, ibv_num_qps, now_ns, &rx_rslot)) {
+                    uint32_t rq = q;
                     uint32_t imm = pack_rdma_repair_imm(req->rdma_rslot, req->rdma_token, need_ack_last && is_final_pkt, rx_rslot,
                                                         req->gen_idx, e - req->K);
                     uint32_t rqi = q_rcnt[rq]++;
@@ -1733,7 +1904,8 @@ static bool tx_spray_repair_batch(vxfec_tx_slot_t *req, uint8_t flags, const uin
         }
 
         if (need_ack_last && is_last_batch && n_valid > 0u) {
-            ub->hdrs[n_valid - 1u].base.flags |= WIRE_FLAG_NEED_ACK;
+            uint32_t ack_idx = tx_pick_ack_batch_idx(comm, pkt_ports, n_valid);
+            ub->hdrs[ack_idx].base.flags |= WIRE_FLAG_NEED_ACK;
             if (!req->retx_or_ir_sent && req->ack_probe_tx_ns == 0u)
                 req->ack_probe_tx_ns = now_ns;
         }
@@ -2175,6 +2347,8 @@ void vxf_reset_rx_slot(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *s)
     release_rx_slot_vk(s);
     if (s->sys_bitmap != s->inline_bitmap)
         free(s->sys_bitmap);
+    if (s->fec_repaired_bitmap != s->inline_fec_bitmap)
+        free(s->fec_repaired_bitmap);
     if (s->stage_pool_idx > 0 && comm && (uint32_t)s->stage_pool_idx <= VXFEC_STAGE_POOL_SLOTS)
         comm->stage_pool[s->stage_pool_idx - 1].in_use = false;
     else
@@ -2198,6 +2372,9 @@ static void rx_send_ctrl(vxfec_recv_comm_t *comm, const vxfec_ctrl_pkt_t *ctrl, 
     }
 
     size_t inline_len = sizeof(*ctrl) + pay_len;
+    bool mirror_udp_ctrl =
+        (ctrl->pkt_type == PKT_HARQ_IR || ctrl->pkt_type == PKT_SACK || ctrl->pkt_type == PKT_GBN_NACK ||
+         ctrl->pkt_type == PKT_RDMA_CTS || ctrl->pkt_type == PKT_PATH_PROBE_ACK || (ctrl->pkt_type == PKT_DONE && copies > 1));
     if (comm->ibv_ep && !comm->ibv_failed && vxfec_ibv_ep_peer_has_ctrl_rx(comm->ibv_ep) && ctrl->pkt_type != PKT_ERR &&
         vxf_sim_delay_ns() == 0u && inline_len <= VXFEC_IBV_CTRL_MAX_BYTES) {
         uint8_t ibuf[VXFEC_IBV_CTRL_MAX_BYTES];
@@ -2206,8 +2383,11 @@ static void rx_send_ctrl(vxfec_recv_comm_t *comm, const vxfec_ctrl_pkt_t *ctrl, 
             memcpy(ibuf + sizeof(*ctrl), payload, pay_len);
         while (copies > 0 && vxfec_ibv_ep_send_ctrl_inline(comm->ibv_ep, ibuf, (uint32_t)inline_len))
             copies--;
-        if (copies == 0)
-            return;
+        if (copies == 0) {
+            if (!mirror_udp_ctrl)
+                return;
+            copies = 1;
+        }
     }
 
     struct iovec iov[2] = {
@@ -2337,7 +2517,7 @@ static bool rx_prepare_done(vxfec_recv_comm_t *comm, uint32_t msg_seq)
 }
 
 static bool rx_comm_was_done(vxfec_recv_comm_t *comm, uint32_t msg_seq, uint32_t *out_lost, uint32_t *out_k, uint32_t *out_ecn_ce,
-                             uint32_t *out_rx_pkts, uint32_t *out_ecn_mask, bool *out_err)
+                             uint32_t *out_rx_pkts, uint32_t *out_ecn_mask, uint32_t *out_delay_mask, bool *out_err)
 {
     uint64_t seq = rx_done_seq(comm, msg_seq);
     if (seq == 0u || seq > comm->highest_done_seq)
@@ -2354,6 +2534,8 @@ static bool rx_comm_was_done(vxfec_recv_comm_t *comm, uint32_t msg_seq, uint32_t
             *out_rx_pkts = comm->done_rx_pkts[idx];
         if (out_ecn_mask)
             *out_ecn_mask = comm->done_ecn_mask[idx];
+        if (out_delay_mask)
+            *out_delay_mask = comm->done_delay_mask[idx];
         if (out_err)
             *out_err = comm->done_err[idx];
         return true;
@@ -2370,6 +2552,8 @@ static bool rx_comm_was_done(vxfec_recv_comm_t *comm, uint32_t msg_seq, uint32_t
             *out_rx_pkts = 1u;
         if (out_ecn_mask)
             *out_ecn_mask = 0u;
+        if (out_delay_mask)
+            *out_delay_mask = 0u;
         if (out_err)
             *out_err = is_err;
         return true;
@@ -2377,8 +2561,22 @@ static bool rx_comm_was_done(vxfec_recv_comm_t *comm, uint32_t msg_seq, uint32_t
     return false;
 }
 
+static inline uint32_t pack_rdma_done_key(uint8_t rslot, uint8_t token, uint16_t gen_idx)
+{
+    return (1u << 31u) | (((uint32_t)rslot & 0x3fu) << 25u) | (((uint32_t)token & 0x7u) << 22u) | (uint32_t)gen_idx;
+}
+
+static void rx_invalidate_rdma_done_token(vxfec_recv_comm_t *comm, uint8_t rslot, uint8_t token)
+{
+    uint32_t prefix = pack_rdma_done_key(rslot, token, 0u) & ~0xffffu;
+    for (uint32_t c_idx = 0u; c_idx < VXFEC_RECENT_DONE_CACHE; c_idx++) {
+        if ((comm->recent_done_rdma_key[c_idx] & ~0xffffu) == prefix)
+            comm->recent_done_rdma_key[c_idx] = 0u;
+    }
+}
+
 static void rx_record_done(vxfec_recv_comm_t *comm, uint32_t msg_seq, uint32_t K, uint32_t lost_sys, uint32_t ecn_ce,
-                           uint32_t rx_pkts, uint32_t ecn_mask, bool is_err)
+                           uint32_t rx_pkts, uint32_t ecn_mask, uint32_t delay_mask, uint64_t ref_done_ns, bool is_err)
 {
     if (msg_seq == 0u)
         return;
@@ -2390,7 +2588,19 @@ static void rx_record_done(vxfec_recv_comm_t *comm, uint32_t msg_seq, uint32_t K
     comm->done_ecn_ce[idx] = ecn_ce;
     comm->done_rx_pkts[idx] = rx_pkts;
     comm->done_ecn_mask[idx] = ecn_mask;
+    comm->done_delay_mask[idx] = delay_mask;
+    comm->done_ref_ns[idx] = ref_done_ns;
     comm->done_err[idx] = is_err;
+    if (is_err || ref_done_ns == 0u || lost_sys == 0u) {
+        uint32_t c_idx = msg_seq & (VXFEC_RECENT_DONE_CACHE - 1u);
+        if (comm->recent_done_seq[c_idx] == msg_seq) {
+            comm->recent_done_seq[c_idx] = 0u;
+            comm->recent_done_rdma_key[c_idx] = 0u;
+            free(comm->recent_done_missing[c_idx]);
+            comm->recent_done_missing[c_idx] = NULL;
+            comm->recent_done_missing_k[c_idx] = 0u;
+        }
+    }
     if (seq > comm->highest_done_seq)
         comm->highest_done_seq = seq;
 
@@ -2545,7 +2755,7 @@ static void rx_fail_slot(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot, ncclRes
     uint32_t fail_tag = slot->tag;
     uint32_t fail_tag_seq = slot->tag_seq;
     (void)rx_prepare_done(comm, slot->msg_seq);
-    rx_record_done(comm, slot->msg_seq, slot->K, 0u, 0u, 0u, 0u, true);
+    rx_record_done(comm, slot->msg_seq, slot->K, 0u, 0u, 0u, 0u, 0u, 0u, true);
     vxfec_ctrl_pkt_t ehdr = {
         .magic = VXFEC_NET_MAGIC,
         .cookie = comm->cookie,
@@ -2564,7 +2774,7 @@ static void rx_fail_slot(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot, ncclRes
             if (comm->slots[i].active && ((req && comm->slots[i].bound_req == req) ||
                                           (comm->slots[i].tag == fail_tag && comm->slots[i].tag_seq == fail_tag_seq))) {
                 (void)rx_prepare_done(comm, comm->slots[i].msg_seq);
-                rx_record_done(comm, comm->slots[i].msg_seq, comm->slots[i].K, 0u, 0u, 0u, 0u, true);
+                rx_record_done(comm, comm->slots[i].msg_seq, comm->slots[i].K, 0u, 0u, 0u, 0u, 0u, 0u, true);
                 ehdr.msg_seq = comm->slots[i].msg_seq;
                 ehdr.tag = comm->slots[i].tag;
                 rx_send_ctrl(comm, &ehdr, NULL, 0, 1);
@@ -2584,6 +2794,22 @@ static inline size_t rx_port_counts_bytes(const vxfec_recv_comm_t *comm)
         return VXFEC_IBV_MAX_QPS * sizeof(uint16_t);
     uint32_t np = (comm->num_ports <= VXFEC_MAX_PORTS) ? comm->num_ports : VXFEC_MAX_PORTS;
     return (np > 1u) ? ((size_t)np * sizeof(uint16_t)) : 0u;
+}
+
+static inline uint32_t rx_effective_delay_mask(const vxfec_recv_comm_t *comm, const vxfec_rx_slot_t *slot)
+{
+    uint32_t mask = slot->delay_port_mask;
+    uint32_t nb =
+        (comm->ibv_ep != NULL) ? VXFEC_IBV_MAX_QPS : ((comm->num_ports <= VXFEC_MAX_PORTS) ? comm->num_ports : VXFEC_MAX_PORTS);
+    if (nb > 32u)
+        nb = 32u;
+    for (uint32_t p = 0u; p < nb; p++) {
+        uint8_t hits = slot->port_skew_hits[p];
+        uint16_t rx_q = slot->rx_qp_pkts[p];
+        if (hits > 0u && rx_q > 0u && (uint32_t)hits * 2u >= (uint32_t)rx_q)
+            mask |= (1u << p);
+    }
+    return mask;
 }
 
 static void rx_finish_slot(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot, bool used_fec)
@@ -2643,13 +2869,49 @@ static void rx_finish_slot(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot, bool 
     uint64_t dwell_us64 = (ref_rx_ns > 0u && done_ns > ref_rx_ns) ? ((done_ns - ref_rx_ns) / 1000ULL) : 0u;
     uint32_t dwell_us = (dwell_us64 > UINT32_MAX) ? UINT32_MAX : (uint32_t)dwell_us64;
 
-    rx_record_done(comm, slot->msg_seq, slot->K, lost, ecn_ce, rx_pkts, slot->ecn_port_mask, false);
+    uint64_t post_done_ref_ns = 0u;
+    if (!slot->sys_retx_requested) {
+        if (slot->first_proactive_rx_ns > 0u)
+            post_done_ref_ns = slot->first_proactive_rx_ns;
+        else if (slot->tail_seen && slot->tail_seen_ns > 0u)
+            post_done_ref_ns = slot->tail_seen_ns;
+        else if (used_fec && slot->last_pkt_ns > 0u)
+            post_done_ref_ns = slot->last_pkt_ns;
+    }
+    if (post_done_ref_ns > 0u && lost > 0u && slot->sys_bitmap != NULL && slot->K > 0u) {
+        uint32_t c_idx = slot->msg_seq & (VXFEC_RECENT_DONE_CACHE - 1u);
+        size_t bm_bytes = ((size_t)slot->K + 7u) / 8u;
+        free(comm->recent_done_missing[c_idx]);
+        comm->recent_done_missing[c_idx] = (uint8_t *)calloc(bm_bytes, 1u);
+        comm->recent_done_missing_k[c_idx] = comm->recent_done_missing[c_idx] ? slot->K : 0u;
+        if (comm->recent_done_missing[c_idx]) {
+            comm->recent_done_seq[c_idx] = slot->msg_seq;
+            comm->recent_done_tag[c_idx] = slot->tag;
+            comm->recent_done_rdma_key[c_idx] = (req->rdma_cts_sent && req->cts_token != 0u)
+                                                    ? pack_rdma_done_key(req->rslot_idx, req->cts_token, slot->gen_idx)
+                                                    : 0u;
+            for (uint32_t e = 0u; e < slot->K; e++) {
+                bool fec_rep = (slot->fec_repaired_bitmap != NULL && e < slot->fec_repaired_k &&
+                                (slot->fec_repaired_bitmap[e >> 3u] & (1u << (e & 7u))) != 0u);
+                bool wire_had = ((slot->sys_bitmap[e >> 3u] & (1u << (e & 7u))) != 0u) && !fec_rep;
+                if (!wire_had)
+                    comm->recent_done_missing[c_idx][e >> 3u] |= (uint8_t)(1u << (e & 7u));
+            }
+        } else {
+            comm->recent_done_seq[c_idx] = 0u;
+            comm->recent_done_rdma_key[c_idx] = 0u;
+        }
+    }
+
+    uint32_t eff_delay_mask = rx_effective_delay_mask(comm, slot);
+    rx_record_done(comm, slot->msg_seq, slot->K, lost, ecn_ce, rx_pkts, slot->ecn_port_mask, eff_delay_mask, post_done_ref_ns,
+                   false);
 
     vxfec_ctrl_pkt_t dhdr = {
         .magic = VXFEC_NET_MAGIC,
         .cookie = comm->cookie,
         .pkt_type = PKT_DONE,
-        .flags = slot->tail_seen ? 1u : 0u,
+        .flags = (slot->tail_seen ? CTRL_FLAG_TAIL_SEEN : 0u) | ((eff_delay_mask != 0u) ? CTRL_FLAG_DELAY_MASK : 0u),
         .msg_seq = slot->msg_seq,
         .tag = slot->tag,
         .K = slot->K,
@@ -2657,6 +2919,7 @@ static void rx_finish_slot(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot, bool 
         .ecn_ce_pkts = ecn_ce,
         .ecn_port_mask = slot->ecn_port_mask,
         .esi = lost,
+        .ir_count = eff_delay_mask,
         .dwell_us = dwell_us,
     };
     size_t done_pay_len = rx_port_counts_bytes(comm);
@@ -3173,6 +3436,152 @@ out:
     return accepted;
 }
 
+static uint64_t rx_skew_thresh_ns(const vxfec_recv_comm_t *comm)
+{
+    int64_t qd_us = atomic_load_explicit(&vxf_cfg_target_qdelay_us, memory_order_relaxed);
+    if (qd_us == 0)
+        return 0u;
+    uint64_t target_ns = 1000000ULL;
+    if (qd_us > 0)
+        target_ns = (uint64_t)qd_us * 1000ULL;
+    else if (comm && comm->peer_srtt_ns > 0u)
+        target_ns = clamp_u64(comm->peer_srtt_ns, 500000ULL, 2500000ULL);
+    uint64_t thresh_ns = clamp_u64(target_ns / 2u, 250000ULL, 1000000ULL);
+    if (comm && comm->peer_srtt_ns > 4000000ULL && (comm->peer_srtt_ns >> 3u) > thresh_ns)
+        thresh_ns = comm->peer_srtt_ns >> 3u;
+    return thresh_ns;
+}
+
+/*
+ * clock-sync-free per-port arrival lag detector for UDP and headerless IBV_QPT_UC:
+ *   derives lag strictly from proven transmit-order precedence (64-packet sub-batches or 512-packet
+ *   wide GSO batches, systematic -> proactive repair, initial flight -> PKT_TAIL, and post-PKT_DONE
+ *   late arrivals) while subtracting RX poll gaps.
+ */
+static void rx_record_port_arrival_skew(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot, uint32_t port, uint32_t esi,
+                                        uint64_t now_ns)
+{
+    if (!comm || !slot || now_ns == 0u || port >= VXFEC_MAX_PORTS || port >= 32u)
+        return;
+    if (comm->num_ports <= 1u && comm->ibv_ep == NULL)
+        return;
+    if (slot->K < 8u)
+        return;
+
+    uint64_t obs_ns = (comm->prev_rx_poll_ns > 0u && comm->prev_rx_poll_ns <= now_ns) ? comm->prev_rx_poll_ns : now_ns;
+    uint64_t earliest_later_ns = 0u;
+
+    if (esi < slot->K) {
+        if (slot->sys_retx_requested)
+            return;
+        if (slot->sys_bitmap && (slot->sys_bitmap[esi >> 3u] & (1u << (esi & 7u))) != 0u)
+            return;
+        uint32_t max_batch = (comm->ibv_ep != NULL || (slot->subbatch64_seen && !slot->wide_batch_seen)) ? VXFEC_SYS_SUBBATCH_PKTS
+                                                                                                         : VXFEC_UDP_SYS_TX_BATCH;
+        uint32_t min_span = (max_batch <= VXFEC_SYS_SUBBATCH_PKTS) ? 32u : VXFEC_SKEW_BUCKET_SPAN;
+        uint32_t ceil_span = (slot->K + VXFEC_SKEW_BUCKETS - 1u) / VXFEC_SKEW_BUCKETS;
+        uint32_t span = (ceil_span > min_span) ? ceil_span : min_span;
+        uint32_t min_step = ((max_batch - 1u + span - 1u) / span) + 1u;
+        uint32_t b = esi / span;
+        if (b >= VXFEC_SKEW_BUCKETS)
+            b = VXFEC_SKEW_BUCKETS - 1u;
+        if (slot->skew_bucket_rx_ns[b] == 0u || now_ns < slot->skew_bucket_rx_ns[b])
+            slot->skew_bucket_rx_ns[b] = now_ns;
+
+        /* require min ESI gap > max_batch - 1 so even unaligned paced batches cannot straddle */
+        for (uint32_t bp = b + min_step; bp < VXFEC_SKEW_BUCKETS; bp++) {
+            uint64_t t = slot->skew_bucket_rx_ns[bp];
+            if (t != 0u && (earliest_later_ns == 0u || t < earliest_later_ns))
+                earliest_later_ns = t;
+        }
+        if (slot->first_proactive_rx_ns != 0u && (earliest_later_ns == 0u || slot->first_proactive_rx_ns < earliest_later_ns))
+            earliest_later_ns = slot->first_proactive_rx_ns;
+        if (slot->tail_seen && slot->tail_seen_ns != 0u && (earliest_later_ns == 0u || slot->tail_seen_ns < earliest_later_ns))
+            earliest_later_ns = slot->tail_seen_ns;
+    } else {
+        if (slot->rep_ir_requested)
+            return;
+        if (slot->first_proactive_rx_ns == 0u || now_ns < slot->first_proactive_rx_ns)
+            slot->first_proactive_rx_ns = now_ns;
+        if (slot->tail_seen && slot->tail_seen_ns != 0u)
+            earliest_later_ns = slot->tail_seen_ns;
+    }
+
+    if (earliest_later_ns == 0u)
+        return;
+
+    uint64_t thresh_ns = rx_skew_thresh_ns(comm);
+    if (thresh_ns == 0u)
+        return;
+    if (obs_ns <= earliest_later_ns + (thresh_ns >> 1u)) {
+        comm->post_done_hits[port] = 0u;
+        return;
+    }
+
+    uint64_t lag_ns = obs_ns - earliest_later_ns;
+    if (lag_ns < thresh_ns)
+        return;
+    if (slot->port_skew_hits[port] < 255u)
+        slot->port_skew_hits[port]++;
+    if (slot->port_skew_hits[port] >= 2u || lag_ns >= 2u * thresh_ns)
+        slot->delay_port_mask |= (1u << port);
+}
+
+static bool rx_record_post_done_arrival(vxfec_recv_comm_t *comm, uint32_t msg_seq, uint32_t port, uint32_t esi, uint64_t now_ns,
+                                        uint32_t *inout_lost, uint32_t *inout_delay_mask, bool *out_lost_changed)
+{
+    if (out_lost_changed)
+        *out_lost_changed = false;
+    if (!comm || msg_seq == 0u || now_ns == 0u || port >= VXFEC_MAX_PORTS || port >= 32u)
+        return false;
+    if (comm->num_ports <= 1u && comm->ibv_ep == NULL)
+        return false;
+    uint64_t seq = rx_done_seq(comm, msg_seq);
+    uint32_t idx = msg_seq & (VXFEC_DONE_RING - 1u);
+    if (seq == 0u || comm->done_seqs[idx] != seq || comm->done_err[idx] || comm->done_ref_ns[idx] == 0u || esi >= comm->done_k[idx])
+        return false;
+
+    uint32_t c_idx = msg_seq & (VXFEC_RECENT_DONE_CACHE - 1u);
+    uint8_t bit = (uint8_t)(1u << (esi & 7u));
+    if (comm->recent_done_seq[c_idx] != msg_seq || comm->recent_done_missing[c_idx] == NULL ||
+        esi >= comm->recent_done_missing_k[c_idx] || (comm->recent_done_missing[c_idx][esi >> 3u] & bit) == 0u)
+        return false;
+    comm->recent_done_missing[c_idx][esi >> 3u] &= (uint8_t)~bit;
+    if (comm->done_lost[idx] > 0u) {
+        comm->done_lost[idx]--;
+        if (out_lost_changed)
+            *out_lost_changed = true;
+    }
+    if (inout_lost)
+        *inout_lost = comm->done_lost[idx];
+
+    uint64_t thresh_ns = rx_skew_thresh_ns(comm);
+    if (thresh_ns == 0u)
+        return false;
+    uint64_t obs_ns = (comm->prev_rx_poll_ns > 0u && comm->prev_rx_poll_ns <= now_ns) ? comm->prev_rx_poll_ns : now_ns;
+    uint64_t ref_ns = comm->done_ref_ns[idx];
+    if (obs_ns <= ref_ns + (thresh_ns >> 1u)) {
+        comm->post_done_hits[port] = 0u;
+        return false;
+    }
+    uint64_t lag_ns = obs_ns - ref_ns;
+    if (lag_ns < thresh_ns)
+        return false;
+
+    if (comm->post_done_hits[port] < 255u)
+        comm->post_done_hits[port]++;
+    if (comm->post_done_hits[port] >= 2u || lag_ns >= 2u * thresh_ns) {
+        uint32_t pbit = (1u << port);
+        bool newly_flagged = ((comm->done_delay_mask[idx] & pbit) == 0u);
+        comm->done_delay_mask[idx] |= pbit;
+        comm->post_done_hits[port] = 0u;
+        if (inout_delay_mask)
+            *inout_delay_mask = comm->done_delay_mask[idx];
+        return newly_flagged;
+    }
+    return false;
+}
+
 static void rx_send_win_ack(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot)
 {
     slot->last_acked_pkts = slot->rx_pkt_cnt;
@@ -3183,10 +3592,12 @@ static void rx_send_win_ack(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot)
         dwell_us = (dw > UINT32_MAX) ? UINT32_MAX : (uint32_t)dw;
         slot->probe_rx_ns = 0u;
     }
+    uint32_t eff_delay_mask = rx_effective_delay_mask(comm, slot);
     vxfec_ctrl_pkt_t whdr = {
         .magic = VXFEC_NET_MAGIC,
         .cookie = comm->cookie,
         .pkt_type = PKT_WIN_ACK,
+        .flags = (eff_delay_mask != 0u) ? CTRL_FLAG_DELAY_MASK : 0u,
         .msg_seq = slot->msg_seq,
         .tag = slot->tag,
         .K = slot->K,
@@ -3194,6 +3605,7 @@ static void rx_send_win_ack(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot)
         .ecn_ce_pkts = slot->rx_ecn_ce_cnt,
         .ecn_port_mask = slot->ecn_port_mask,
         .esi = slot->max_init_esi_plus1,
+        .ir_count = eff_delay_mask,
         .dwell_us = dwell_us,
     };
     rx_send_ctrl(comm, &whdr, NULL, 0, 1);
@@ -3226,10 +3638,17 @@ static void rx_send_sack_missing(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot)
         sack_bytes += port_bytes;
     }
 
+    uint64_t sack_now_ns = mono_ns();
+    uint64_t ref_rx_ns = slot->tail_seen ? slot->tail_seen_ns : slot->last_pkt_ns;
+    uint64_t dwell_us64 = (ref_rx_ns > 0u && sack_now_ns > ref_rx_ns) ? ((sack_now_ns - ref_rx_ns) / 1000ULL) : 0u;
+    uint32_t dwell_us = (dwell_us64 > UINT32_MAX) ? UINT32_MAX : (uint32_t)dwell_us64;
+
+    uint32_t eff_delay_mask = rx_effective_delay_mask(comm, slot);
     vxfec_ctrl_pkt_t shdr = {
         .magic = VXFEC_NET_MAGIC,
         .cookie = comm->cookie,
         .pkt_type = PKT_SACK,
+        .flags = (eff_delay_mask != 0u) ? CTRL_FLAG_DELAY_MASK : 0u,
         .sack_cnt = (uint16_t)cnt,
         .msg_seq = slot->msg_seq,
         .tag = slot->tag,
@@ -3237,6 +3656,8 @@ static void rx_send_sack_missing(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot)
         .rx_pkts = slot->rx_pkt_cnt,
         .ecn_ce_pkts = slot->rx_ecn_ce_cnt,
         .ecn_port_mask = slot->ecn_port_mask,
+        .ir_count = eff_delay_mask,
+        .dwell_us = dwell_us,
     };
     rx_send_ctrl(comm, &shdr, sack_pay, sack_bytes, 1);
 }
@@ -3392,6 +3813,7 @@ static void rx_evaluate_slot(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot, uin
         if (slot->last_fb_ns != 0u && (now_ns - slot->last_fb_ns) < gbn_cool_ns)
             return;
         slot->last_fb_ns = now_ns;
+        slot->sys_retx_requested = true;
 
         uint32_t first_miss = 0u;
         for (uint32_t e = 0; e < slot->K; e++) {
@@ -3424,6 +3846,7 @@ static void rx_evaluate_slot(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot, uin
         if (slot->last_fb_ns != 0u && (now_ns - slot->last_fb_ns) < fb_cool_ns)
             return;
         slot->last_fb_ns = now_ns;
+        slot->sys_retx_requested = true;
         rx_send_sack_missing(comm, slot);
         return;
     }
@@ -3434,6 +3857,25 @@ static void rx_evaluate_slot(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot, uin
             return;
         if (slot->initial_missing_sys == 0u)
             slot->initial_missing_sys = missing;
+        if (!slot->sys_retx_requested && slot->sys_bitmap != NULL && slot->K > 0u) {
+            if (!slot->fec_repaired_bitmap) {
+                if (slot->K <= sizeof(slot->inline_fec_bitmap) * 8u) {
+                    memset(slot->inline_fec_bitmap, 0, sizeof(slot->inline_fec_bitmap));
+                    slot->fec_repaired_bitmap = slot->inline_fec_bitmap;
+                    slot->fec_repaired_k = slot->K;
+                } else {
+                    slot->fec_repaired_bitmap = (uint8_t *)calloc(((size_t)slot->K + 7u) / 8u, 1u);
+                    if (slot->fec_repaired_bitmap)
+                        slot->fec_repaired_k = slot->K;
+                }
+            }
+            if (slot->fec_repaired_bitmap) {
+                for (uint32_t e = 0u; e < slot->fec_repaired_k; e++) {
+                    if ((slot->sys_bitmap[e >> 3u] & (1u << (e & 7u))) == 0u)
+                        slot->fec_repaired_bitmap[e >> 3u] |= (uint8_t)(1u << (e & 7u));
+                }
+            }
+        }
         if (slot->flags == WIRE_FLAG_RS_CAUCHY8) {
             int dst = rx_try_rs8_decode(comm, slot);
             if (dst == 0)
@@ -3471,6 +3913,7 @@ static void rx_evaluate_slot(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot, uin
 
     if (dec.action == HARQ_SACK_RETX) {
         slot->last_fb_ns = now_ns;
+        slot->sys_retx_requested = true;
         rx_send_sack_missing(comm, slot);
     } else if (dec.action == HARQ_IR_PARITY) {
         uint32_t start_esi = (slot->max_rep_esi >= slot->K) ? (slot->max_rep_esi + 1u) : slot->K;
@@ -3484,11 +3927,19 @@ static void rx_evaluate_slot(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot, uin
             start_esi = (slot->max_rep_esi >= slot->K) ? (slot->max_rep_esi + 1u) : slot->K;
         }
         slot->last_fb_ns = now_ns;
+        slot->rep_ir_requested = true;
+        uint64_t ir_now_ns = mono_ns();
+        uint64_t ref_rx_ns = slot->tail_seen ? slot->tail_seen_ns : slot->last_pkt_ns;
+        uint64_t ir_dwell64 = (ref_rx_ns > 0u && ir_now_ns > ref_rx_ns) ? ((ir_now_ns - ref_rx_ns) / 1000ULL) : 0u;
+        uint32_t ir_dwell_us = (ir_dwell64 > UINT32_MAX) ? UINT32_MAX : (uint32_t)ir_dwell64;
+        uint32_t eff_delay_mask = rx_effective_delay_mask(comm, slot);
+        bool has_delay_mask = (eff_delay_mask != 0u);
         vxfec_ctrl_pkt_t ihdr = {
             .magic = VXFEC_NET_MAGIC,
             .cookie = comm->cookie,
             .pkt_type = PKT_HARQ_IR,
-            .flags = slot->flags,
+            .flags = slot->flags | (has_delay_mask ? CTRL_FLAG_DELAY_MASK : 0u),
+            .sack_cnt = has_delay_mask ? ((ir_dwell_us > UINT16_MAX) ? UINT16_MAX : (uint16_t)ir_dwell_us) : 0u,
             .msg_seq = slot->msg_seq,
             .tag = slot->tag,
             .K = slot->K,
@@ -3497,11 +3948,22 @@ static void rx_evaluate_slot(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot, uin
             .ecn_port_mask = slot->ecn_port_mask,
             .esi = start_esi,
             .ir_count = dec.request_count,
+            .dwell_us = has_delay_mask ? eff_delay_mask : ir_dwell_us,
         };
         size_t ir_pay_len = rx_port_counts_bytes(comm);
         const void *ir_pay = (ir_pay_len > 0u) ? (const void *)slot->rx_qp_pkts : NULL;
         rx_send_ctrl(comm, &ihdr, ir_pay, ir_pay_len, 1);
     }
+}
+
+static inline void rx_reconcile_arrived_sys_loss(vxfec_rx_slot_t *slot, uint32_t e, bool was_new)
+{
+    bool had_fec_bit = (slot->fec_repaired_bitmap != NULL && e < slot->fec_repaired_k &&
+                        (slot->fec_repaired_bitmap[e >> 3u] & (1u << (e & 7u))) != 0u);
+    if (had_fec_bit)
+        slot->fec_repaired_bitmap[e >> 3u] &= (uint8_t)~(1u << (e & 7u));
+    if ((was_new || had_fec_bit) && !slot->sys_retx_requested && slot->initial_missing_sys > 0u)
+        slot->initial_missing_sys--;
 }
 
 static void rx_apply_direct_sys_sym(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot, uint32_t port, uint32_t e, bool need_win_ack,
@@ -3511,6 +3973,7 @@ static void rx_apply_direct_sys_sym(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *sl
         return;
     if (port < VXFEC_IBV_MAX_QPS && slot->rx_qp_pkts[port] < UINT16_MAX)
         slot->rx_qp_pkts[port]++;
+    rx_record_port_arrival_skew(comm, slot, port, e, now_ns);
     if ((size_t)e * slot->sym_T < slot->total_bytes) {
         atomic_fetch_add_explicit(&vxf_st_rx_sys_pkts, 1, memory_order_relaxed);
         /* CTS permits RDMA into a CUDA destination only when its DMA-BUF MR is registered. */
@@ -3529,12 +3992,14 @@ static void rx_apply_direct_sys_sym(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *sl
         slot->max_init_esi_plus1 = e + 1u;
 
     uint8_t mask = (uint8_t)(1u << (e & 7u));
-    if (!(slot->sys_bitmap[e >> 3u] & mask)) {
+    bool was_new = !(slot->sys_bitmap[e >> 3u] & mask);
+    if (was_new) {
         if (e != slot->rx_sys_cnt)
             atomic_fetch_add_explicit(&vxf_st_rx_ooo_pkts, 1, memory_order_relaxed);
         slot->sys_bitmap[e >> 3u] |= mask;
         slot->rx_sys_cnt++;
     }
+    rx_reconcile_arrived_sys_loss(slot, e, was_new);
 
     uint32_t ack_cadence = (slot->num_gens > 1u) ? VXFEC_SLICE_WIN_ACK_PKTS : VXFEC_WIN_ACK_PKTS;
     if (slot->rx_sys_cnt < slot->K && (need_win_ack || (slot->rx_pkt_cnt - slot->last_acked_pkts) >= ack_cadence))
@@ -3549,6 +4014,7 @@ static void rx_apply_direct_rep_sym(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *sl
     if (port < VXFEC_IBV_MAX_QPS && slot->rx_qp_pkts[port] < UINT16_MAX)
         slot->rx_qp_pkts[port]++;
     uint32_t esi = slot->K + rep_ord;
+    rx_record_port_arrival_skew(comm, slot, port, esi, now_ns);
     slot->last_pkt_ns = now_ns;
     slot->rx_pkt_cnt++;
     if (need_win_ack && slot->probe_rx_ns == 0u)
@@ -3782,11 +4248,24 @@ static void rx_process_wire_pkt(vxfec_recv_comm_t *comm, uint32_t p, const uint8
 
     rx_confirm_handshake(comm);
 
+    if (hdr.pkt_type == PKT_PATH_PROBE) {
+        vxfec_ctrl_pkt_t pahdr = {
+            .magic = VXFEC_NET_MAGIC,
+            .cookie = comm->cookie,
+            .pkt_type = PKT_PATH_PROBE_ACK,
+            .msg_seq = hdr.msg_seq,
+            .ecn_port_mask = (p < 32u) ? (1u << p) : 0u,
+            .esi = hdr.esi,
+        };
+        rx_send_ctrl(comm, &pahdr, NULL, 0, 1);
+        return;
+    }
+
     if (hdr.pkt_type == PKT_ERR) {
         if (hdr.msg_seq == 0u || hdr.tag_seq == 0u)
             return;
         if (rx_prepare_done(comm, hdr.msg_seq))
-            rx_record_done(comm, hdr.msg_seq, 1u, 0u, 0u, 0u, 0u, true);
+            rx_record_done(comm, hdr.msg_seq, 1u, 0u, 0u, 0u, 0u, 0u, 0u, true);
         vxfec_ctrl_pkt_t ehdr = {
             .magic = VXFEC_NET_MAGIC,
             .cookie = comm->cookie,
@@ -3803,7 +4282,7 @@ static void rx_process_wire_pkt(vxfec_recv_comm_t *comm, uint32_t p, const uint8
                 m &= m - 1ULL;
                 if (comm->slots[i].active && comm->slots[i].tag == hdr.tag && comm->slots[i].tag_seq == hdr.tag_seq) {
                     if (rx_prepare_done(comm, comm->slots[i].msg_seq))
-                        rx_record_done(comm, comm->slots[i].msg_seq, comm->slots[i].K, 0u, 0u, 0u, 0u, true);
+                        rx_record_done(comm, comm->slots[i].msg_seq, comm->slots[i].K, 0u, 0u, 0u, 0u, 0u, 0u, true);
                     vxf_reset_rx_slot(comm, &comm->slots[i]);
                 }
             }
@@ -3854,7 +4333,7 @@ static void rx_process_wire_pkt(vxfec_recv_comm_t *comm, uint32_t p, const uint8
             return;
     }
 
-    if (hdr.srtt_us > 0u && (hdr.pkt_type == PKT_DATA || hdr.pkt_type == PKT_TAIL)) {
+    if (hdr.srtt_us > 0u && (hdr.pkt_type == PKT_DATA || hdr.pkt_type == PKT_TAIL || hdr.pkt_type == PKT_RDMA_GEN)) {
         uint64_t srtt_sample = (uint64_t)hdr.srtt_us * 1000ULL;
         comm->peer_srtt_ns = (comm->peer_srtt_ns == 0u) ? srtt_sample : ((7u * comm->peer_srtt_ns + srtt_sample) / 8u);
     }
@@ -3864,14 +4343,18 @@ static void rx_process_wire_pkt(vxfec_recv_comm_t *comm, uint32_t p, const uint8
         return;
     bool need_win_ack = (hdr.flags & WIRE_FLAG_NEED_ACK) != 0u;
 
-    uint32_t prev_lost = 0u, prev_ecn_mask = 0u, prev_k = 0u, prev_rx_pkts = 0u, prev_ecn_ce = 0u;
+    uint32_t prev_lost = 0u, prev_ecn_mask = 0u, prev_delay_mask = 0u, prev_k = 0u, prev_rx_pkts = 0u, prev_ecn_ce = 0u;
     bool prev_err = false;
-    if (rx_comm_was_done(comm, hdr.msg_seq, &prev_lost, &prev_k, &prev_ecn_ce, &prev_rx_pkts, &prev_ecn_mask, &prev_err)) {
+    if (rx_comm_was_done(comm, hdr.msg_seq, &prev_lost, &prev_k, &prev_ecn_ce, &prev_rx_pkts, &prev_ecn_mask, &prev_delay_mask,
+                         &prev_err)) {
         if (hdr.pkt_type == PKT_TAIL || hdr.pkt_type == PKT_DATA) {
+            if (!prev_err && hdr.pkt_type == PKT_DATA && hdr.esi < prev_k)
+                (void)rx_record_post_done_arrival(comm, hdr.msg_seq, p, hdr.esi, now_ns, &prev_lost, &prev_delay_mask, NULL);
             vxfec_ctrl_pkt_t dhdr = {
                 .magic = VXFEC_NET_MAGIC,
                 .cookie = comm->cookie,
                 .pkt_type = prev_err ? PKT_ERR : PKT_DONE,
+                .flags = (!prev_err && prev_delay_mask != 0u) ? CTRL_FLAG_DELAY_MASK : 0u,
                 .msg_seq = hdr.msg_seq,
                 .tag = hdr.tag,
                 .K = prev_k,
@@ -3879,6 +4362,7 @@ static void rx_process_wire_pkt(vxfec_recv_comm_t *comm, uint32_t p, const uint8
                 .ecn_ce_pkts = prev_ecn_ce,
                 .ecn_port_mask = prev_ecn_mask,
                 .esi = prev_lost,
+                .ir_count = prev_err ? 0u : prev_delay_mask,
             };
             rx_send_ctrl(comm, &dhdr, NULL, 0, 1);
         }
@@ -3888,7 +4372,7 @@ static void rx_process_wire_pkt(vxfec_recv_comm_t *comm, uint32_t p, const uint8
     if (rx_tag_seq_is_retired(comm, hdr.tag, hdr.tag_seq)) {
         if (hdr.pkt_type == PKT_TAIL || hdr.pkt_type == PKT_DATA) {
             if (rx_prepare_done(comm, hdr.msg_seq))
-                rx_record_done(comm, hdr.msg_seq, hdr.K, 0u, 0u, 0u, 0u, true);
+                rx_record_done(comm, hdr.msg_seq, hdr.K, 0u, 0u, 0u, 0u, 0u, 0u, true);
             vxfec_ctrl_pkt_t ehdr = {
                 .magic = VXFEC_NET_MAGIC,
                 .cookie = comm->cookie,
@@ -3961,6 +4445,15 @@ static void rx_process_wire_pkt(vxfec_recv_comm_t *comm, uint32_t p, const uint8
         slot->rx_pkt_cnt++;
         if (p < VXFEC_MAX_PORTS && slot->rx_qp_pkts[p] < UINT16_MAX)
             slot->rx_qp_pkts[p]++;
+        if (!slot->sys_retx_requested) {
+            if ((hdr.flags & WIRE_FLAG_SUBBATCH64) != 0u) {
+                slot->subbatch64_seen = true;
+            } else if (!slot->wide_batch_seen) {
+                slot->wide_batch_seen = true;
+                memset(slot->skew_bucket_rx_ns, 0, sizeof(slot->skew_bucket_rx_ns));
+            }
+        }
+        rx_record_port_arrival_skew(comm, slot, p, e, now_ns);
         if (need_win_ack && slot->probe_rx_ns == 0u)
             slot->probe_rx_ns = now_ns;
         if (!slot->tail_seen && hdr.esi < UINT32_MAX && hdr.esi + 1u > slot->max_init_esi_plus1)
@@ -3972,7 +4465,8 @@ static void rx_process_wire_pkt(vxfec_recv_comm_t *comm, uint32_t p, const uint8
             atomic_fetch_add_explicit(&vxf_st_rx_ecn_ce_pkts, 1, memory_order_relaxed);
         }
 
-        if (!(slot->sys_bitmap[e >> 3u] & (1u << (e & 7u)))) {
+        bool was_new = !(slot->sys_bitmap[e >> 3u] & (1u << (e & 7u)));
+        if (was_new) {
             if (slot->direct_vram && slot->bound_req && slot->bound_req->mr && slot->bound_req->mr->ptr_type == NCCL_PTR_CUDA &&
                 vxf_mr_can_gpu_rw(slot->bound_req->mr) && !rx_slot_overflows_req(slot)) {
                 size_t sub_off = (size_t)((uintptr_t)slot->bound_req->dst_ptr - (uintptr_t)slot->bound_req->mr->base_ptr) +
@@ -4003,6 +4497,7 @@ static void rx_process_wire_pkt(vxfec_recv_comm_t *comm, uint32_t p, const uint8
                     memcpy(dst_base + off, pay, exp_len);
             }
         }
+        rx_reconcile_arrived_sys_loss(slot, e, was_new);
     } else {
         if (hdr.sym_len != slot->sym_T || pay_avail < slot->sym_T)
             return;
@@ -4011,6 +4506,7 @@ static void rx_process_wire_pkt(vxfec_recv_comm_t *comm, uint32_t p, const uint8
         slot->rx_pkt_cnt++;
         if (p < VXFEC_MAX_PORTS && slot->rx_qp_pkts[p] < UINT16_MAX)
             slot->rx_qp_pkts[p]++;
+        rx_record_port_arrival_skew(comm, slot, p, hdr.esi, now_ns);
         if (need_win_ack && slot->probe_rx_ns == 0u)
             slot->probe_rx_ns = now_ns;
         if (!slot->tail_seen && hdr.esi < UINT32_MAX && hdr.esi + 1u > slot->max_init_esi_plus1)
@@ -4096,7 +4592,7 @@ static void rx_notify_broken_pkt(vxfec_recv_comm_t *comm, const uint8_t *pkt, si
     if (hdr.magic != VXFEC_NET_MAGIC || hdr.cookie != comm->cookie || (hdr.pkt_type != PKT_DATA && hdr.pkt_type != PKT_TAIL))
         return;
     if (rx_prepare_done(comm, hdr.msg_seq))
-        rx_record_done(comm, hdr.msg_seq, hdr.K, 0u, 0u, 0u, 0u, true);
+        rx_record_done(comm, hdr.msg_seq, hdr.K, 0u, 0u, 0u, 0u, 0u, 0u, true);
     vxfec_ctrl_pkt_t ehdr = {
         .magic = VXFEC_NET_MAGIC,
         .cookie = comm->cookie,
@@ -4225,7 +4721,10 @@ uint64_t vxf_rx_deliver_due_headers(vxfec_recv_comm_t *comm, uint64_t now_ns)
         vxfec_delay_ctrl_t *pkt = &comm->header_delay_q[comm->header_delay_head];
         if (pkt->deliver_ns > now_ns)
             return pkt->deliver_ns;
-        rx_process_wire_pkt(comm, 0u, pkt->data, pkt->len, false, now_ns);
+        uint64_t saved_poll_ns = comm->prev_rx_poll_ns;
+        comm->prev_rx_poll_ns = pkt->deliver_ns;
+        rx_process_wire_pkt(comm, pkt->port_idx, pkt->data, pkt->len, false, pkt->deliver_ns);
+        comm->prev_rx_poll_ns = saved_poll_ns;
         comm->header_delay_head = (comm->header_delay_head + 1u) & (VXFEC_DELAY_RING - 1u);
         comm->header_delay_cnt--;
     }
@@ -4233,10 +4732,10 @@ uint64_t vxf_rx_deliver_due_headers(vxfec_recv_comm_t *comm, uint64_t now_ns)
 }
 #endif
 
-static void rx_receive_header(vxfec_recv_comm_t *comm, const uint8_t *buf, size_t len, uint64_t now_ns)
+static void rx_receive_header_port(vxfec_recv_comm_t *comm, uint32_t port, const uint8_t *buf, size_t len, uint64_t now_ns,
+                                   uint64_t delay_ns)
 {
 #if VXFEC_ENABLE_SIM
-    uint64_t delay_ns = vxf_sim_delay_ns();
     if (delay_ns || comm->header_delay_cnt) {
         if (!comm->header_delay_q)
             comm->header_delay_q = calloc(VXFEC_DELAY_RING, sizeof(*comm->header_delay_q));
@@ -4254,13 +4753,21 @@ static void rx_receive_header(vxfec_recv_comm_t *comm, const uint8_t *buf, size_
         vxfec_delay_ctrl_t *pkt = &comm->header_delay_q[tail];
         pkt->deliver_ns = deliver_ns;
         pkt->len = (uint16_t)len;
+        pkt->port_idx = (port < VXFEC_MAX_PORTS) ? (uint8_t)port : 0u;
         memcpy(pkt->data, buf, len);
         if (++comm->header_delay_cnt == 1u)
             vxf_rx_bg_schedule_delay(comm->dev_idx);
         return;
     }
+#else
+    (void)delay_ns;
 #endif
-    rx_process_wire_pkt(comm, 0u, buf, len, false, now_ns);
+    rx_process_wire_pkt(comm, port, buf, len, false, now_ns);
+}
+
+static void rx_receive_header(vxfec_recv_comm_t *comm, const uint8_t *buf, size_t len, uint64_t now_ns)
+{
+    rx_receive_header_port(comm, 0u, buf, len, now_ns, vxf_sim_delay_ns());
 }
 
 bool vxf_rx_drain_ctrl_wire(vxfec_recv_comm_t *comm, uint64_t now_ns)
@@ -4314,10 +4821,15 @@ void vxf_rx_bg_peek_data_ports(vxfec_recv_comm_t *comm)
             }
             rx_confirm_handshake(comm);
 
-            if (hdr.pkt_type == PKT_ERR || rx_comm_was_done(comm, hdr.msg_seq, NULL, NULL, NULL, NULL, NULL, NULL) ||
+            if (hdr.pkt_type == PKT_PATH_PROBE || hdr.pkt_type == PKT_ERR ||
+                rx_comm_was_done(comm, hdr.msg_seq, NULL, NULL, NULL, NULL, NULL, NULL, NULL) ||
                 rx_tag_seq_is_retired(comm, hdr.tag, hdr.tag_seq)) {
                 (void)recv(comm->fds[p], &sink, 1u, MSG_DONTWAIT);
-                rx_receive_header(comm, hbuf, (size_t)n, mono_ns());
+                uint64_t now_ns = mono_ns();
+                bool is_admitted = (hdr.pkt_type == PKT_DATA || hdr.pkt_type == PKT_PATH_PROBE);
+                uint64_t p_delay =
+                    vxf_sim_asym_enabled() ? vxf_sim_port_delay_ns_ex(p, now_ns, (uint32_t)n, is_admitted) : vxf_sim_delay_ns();
+                rx_receive_header_port(comm, p, hbuf, (size_t)n, now_ns, p_delay);
                 continue;
             }
             break;
@@ -4334,6 +4846,61 @@ static uint32_t rx_batch_capacity(vxfec_recv_comm_t *comm, uint64_t delay_ns, ui
     return max;
 }
 
+static void rx_try_post_done_rdma_imm(vxfec_recv_comm_t *comm, uint32_t port, uint8_t rslot, uint8_t token, uint16_t gen_idx,
+                                      uint32_t esi, uint64_t now_ns)
+{
+    uint32_t key = pack_rdma_done_key(rslot, token, gen_idx);
+    bool found = false;
+    uint32_t best_idx = 0u, best_seq = 0u;
+    uint32_t best_lost = 0u, best_ecn_mask = 0u, best_delay_mask = 0u, best_k = 0u, best_rx_pkts = 0u, best_ecn_ce = 0u;
+    for (uint32_t c_idx = 0u; c_idx < VXFEC_RECENT_DONE_CACHE; c_idx++) {
+        uint32_t msg_seq = comm->recent_done_seq[c_idx];
+        if (msg_seq == 0u || comm->recent_done_rdma_key[c_idx] != key)
+            continue;
+        uint32_t prev_lost = 0u, prev_ecn_mask = 0u, prev_delay_mask = 0u, prev_k = 0u, prev_rx_pkts = 0u, prev_ecn_ce = 0u;
+        bool prev_err = false;
+        if (!rx_comm_was_done(comm, msg_seq, &prev_lost, &prev_k, &prev_ecn_ce, &prev_rx_pkts, &prev_ecn_mask, &prev_delay_mask,
+                              &prev_err) ||
+            prev_err) {
+            comm->recent_done_rdma_key[c_idx] = 0u;
+            continue;
+        }
+        if (!found || seq_before(best_seq, msg_seq)) {
+            found = true;
+            best_idx = c_idx;
+            best_seq = msg_seq;
+            best_lost = prev_lost;
+            best_k = prev_k;
+            best_ecn_ce = prev_ecn_ce;
+            best_rx_pkts = prev_rx_pkts;
+            best_ecn_mask = prev_ecn_mask;
+            best_delay_mask = prev_delay_mask;
+        }
+    }
+    if (!found || esi >= best_k)
+        return;
+    bool lost_changed = false;
+    bool newly_flagged =
+        rx_record_post_done_arrival(comm, best_seq, port, esi, now_ns, &best_lost, &best_delay_mask, &lost_changed);
+    if (newly_flagged || lost_changed) {
+        vxfec_ctrl_pkt_t dhdr = {
+            .magic = VXFEC_NET_MAGIC,
+            .cookie = comm->cookie,
+            .pkt_type = PKT_DONE,
+            .flags = (best_delay_mask != 0u) ? CTRL_FLAG_DELAY_MASK : 0u,
+            .msg_seq = best_seq,
+            .tag = comm->recent_done_tag[best_idx],
+            .K = best_k,
+            .rx_pkts = best_rx_pkts,
+            .ecn_ce_pkts = best_ecn_ce,
+            .ecn_port_mask = best_ecn_mask,
+            .esi = best_lost,
+            .ir_count = best_delay_mask,
+        };
+        rx_send_ctrl(comm, &dhdr, NULL, 0, 1);
+    }
+}
+
 static void rx_process_rdma_imm(vxfec_recv_comm_t *comm, uint32_t port, uint32_t imm, uint64_t now_ns)
 {
     bool sliced = false, is_repair = false, need_ack = false;
@@ -4345,8 +4912,11 @@ static void rx_process_rdma_imm(vxfec_recv_comm_t *comm, uint32_t port, uint32_t
         return;
 
     vxfec_rx_req_t *req = &comm->rx_pool[rslot];
-    if (!req->in_use || req->done || !req->rdma_cts_sent || req->cts_token != token)
+    if (!req->in_use || req->done || !req->rdma_cts_sent || req->cts_token != token) {
+        if (!is_repair)
+            rx_try_post_done_rdma_imm(comm, port, rslot, token, gen_idx, esi_or_ord, now_ns);
         return;
+    }
     if (is_repair && !comm->ibv_rep_buf)
         return;
     rx_confirm_handshake(comm);
@@ -4382,8 +4952,11 @@ static void rx_process_rdma_imm(vxfec_recv_comm_t *comm, uint32_t port, uint32_t
         return;
     }
 
-    if (req->expected_num_gens > 0u && (gen_idx >= req->expected_num_gens || rx_req_test_gen_bit(req, gen_idx)))
+    if (req->expected_num_gens > 0u && (gen_idx >= req->expected_num_gens || rx_req_test_gen_bit(req, gen_idx))) {
+        if (!is_repair && gen_idx < req->expected_num_gens)
+            rx_try_post_done_rdma_imm(comm, port, rslot, token, gen_idx, esi_or_ord, now_ns);
         return;
+    }
 
     uint32_t packed = is_repair ? ((1u << 31u) | ((uint32_t)(gen_idx & 0x3fu) << 15u) | ((need_ack ? 1u : 0u) << 14u) |
                                    ((uint32_t)rep_slot << 6u) | (esi_or_ord & 0x3fu))
@@ -4506,9 +5079,15 @@ bool vxf_progress_recv_comm(vxfec_recv_comm_t *comm)
     }
 
     bool did_work = false;
+    bool drained_all = true;
     uint64_t now_ns = mono_ns();
     uint64_t delay_ns = vxf_sim_delay_ns();
     bool asym_links = vxf_sim_asym_enabled();
+    bool use_delay_q = false;
+#if VXFEC_ENABLE_SIM
+    use_delay_q = (delay_ns > 0u || asym_links || comm->delay_cnt > 0u);
+#endif
+    comm->prev_rx_poll_ns = comm->last_rx_poll_ns;
     if (vxf_rx_drain_ctrl_wire(comm, now_ns))
         did_work = true;
 
@@ -4516,14 +5095,18 @@ bool vxf_progress_recv_comm(vxfec_recv_comm_t *comm)
         vxfec_ibv_rx_wc_t wcs[VXFEC_IBV_POLL_MAX];
         uint32_t repost_slots[VXFEC_IBV_POLL_MAX];
         for (;;) {
-            uint32_t capacity = rx_batch_capacity(comm, delay_ns, VXFEC_IBV_POLL_MAX);
-            if (!capacity)
+            uint32_t capacity = rx_batch_capacity(comm, use_delay_q ? 1ULL : 0ULL, VXFEC_IBV_POLL_MAX);
+            if (!capacity) {
+                drained_all = false;
                 break;
+            }
             uint32_t nw = vxfec_ibv_ep_poll_rx(comm->ibv_ep, wcs, capacity);
             for (uint32_t i = 0; i < nw; i++) {
                 repost_slots[i] = wcs[i].slot_id;
                 uint32_t qp_idx = vxfec_ibv_slot_qp(wcs[i].slot_id);
-                uint64_t p_delay = asym_links ? vxf_sim_port_delay_ns(qp_idx) : delay_ns;
+                bool is_admitted = wcs[i].is_rdma_imm || (wcs[i].byte_len >= sizeof(vxfec_wire_hdr_t) &&
+                                                          (wcs[i].data[8] == PKT_DATA || wcs[i].data[8] == PKT_PATH_PROBE));
+                uint64_t p_delay = asym_links ? vxf_sim_port_delay_ns_ex(qp_idx, now_ns, wcs[i].byte_len, is_admitted) : delay_ns;
                 if (wcs[i].is_rdma_imm)
                     rx_receive_rdma_imm(comm, qp_idx, wcs[i].imm_data, now_ns, p_delay, asym_links);
                 else
@@ -4534,6 +5117,7 @@ bool vxf_progress_recv_comm(vxfec_recv_comm_t *comm)
                 (void)vxfec_ibv_ep_repost_rx_batch(comm->ibv_ep, repost_slots, nw);
             }
             if (vxfec_ibv_ep_has_error(comm->ibv_ep)) {
+                comm->prev_rx_poll_ns = 0u;
                 rx_quiesce_broken_ibv(comm);
                 return did_work;
             }
@@ -4553,11 +5137,12 @@ bool vxf_progress_recv_comm(vxfec_recv_comm_t *comm)
         vxfec_rx_udp_batch_t *rb = ensure_rx_udp_batch(comm);
         if (!rb)
             break;
-        uint64_t p_delay = asym_links ? vxf_sim_port_delay_ns(p) : delay_ns;
         for (;;) {
-            uint32_t capacity = rx_batch_capacity(comm, p_delay, VXFEC_RX_BATCH);
-            if (!capacity)
+            uint32_t capacity = rx_batch_capacity(comm, use_delay_q ? 1ULL : 0ULL, VXFEC_RX_BATCH);
+            if (!capacity) {
+                drained_all = false;
                 break;
+            }
             int n = recvmmsg(comm->fds[p], rb->msgs, capacity, MSG_DONTWAIT, NULL);
             if (n <= 0)
                 break;
@@ -4569,6 +5154,8 @@ bool vxf_progress_recv_comm(vxfec_recv_comm_t *comm)
                 rb->msgs[i].msg_hdr.msg_controllen = sizeof(rb->ctrl_bufs[i]);
                 size_t len = rb->msgs[i].msg_len;
                 const uint8_t *pkt = rb->pkt_bufs + (size_t)i * rb->pkt_stride;
+                bool is_admitted = (len >= sizeof(vxfec_wire_hdr_t)) && (pkt[8] == PKT_DATA || pkt[8] == PKT_PATH_PROBE);
+                uint64_t p_delay = asym_links ? vxf_sim_port_delay_ns_ex(p, now_ns, (uint32_t)len, is_admitted) : delay_ns;
 
                 rx_receive_data(comm, p, pkt, len, is_ecn_ce, now_ns, p_delay, asym_links);
             }
@@ -4580,14 +5167,18 @@ bool vxf_progress_recv_comm(vxfec_recv_comm_t *comm)
         vxfec_delay_data_t *front = &comm->delay_q[comm->delay_head];
         if (now_ns < front->deliver_ns)
             break;
+        comm->prev_rx_poll_ns = front->deliver_ns;
         if (front->is_rdma_imm)
-            rx_process_rdma_imm(comm, front->port_idx, front->rdma_imm, now_ns);
+            rx_process_rdma_imm(comm, front->port_idx, front->rdma_imm, front->deliver_ns);
         else
-            rx_process_wire_pkt(comm, front->port_idx, front->data, front->len, front->is_ecn_ce, now_ns);
+            rx_process_wire_pkt(comm, front->port_idx, front->data, front->len, front->is_ecn_ce, front->deliver_ns);
         comm->delay_head = (comm->delay_head + 1u) & (VXFEC_DELAY_RING - 1u);
         comm->delay_cnt--;
     }
 #endif
+    comm->prev_rx_poll_ns = 0u;
+    if (drained_all)
+        comm->last_rx_poll_ns = now_ns;
 
     for (uint32_t w = 0; w < VXFEC_RX_WIRE_SLOTS / 64u; w++) {
         uint64_t m = comm->active_slot_mask[w];
@@ -4894,8 +5485,8 @@ static void tx_spawn_ready_generations(vxfec_send_comm_t *comm)
                 uint32_t slack = wire_flags_ir_slack(req->wire_flags, K);
                 uint32_t max_parity = (req->codec == VXFEC_CODEC_RS_CAUCHY8) ? (VXFEC_RS8_MAX_SHARDS - K) : UINT32_MAX;
                 uint32_t clamped = 0u;
-                req->proactive_target =
-                    harq_paced_iid_parity(K, comm->loss_ewma, slack, max_parity, comm->pacer.cong_level, &clamped);
+                double eff_cong = harq_pacer_effective_cong(&comm->pacer);
+                req->proactive_target = harq_paced_iid_parity(K, comm->loss_ewma, slack, max_parity, eff_cong, &clamped);
                 if (clamped > 0u)
                     atomic_fetch_add_explicit(&vxf_st_tx_fec_clamped_pkts, clamped, memory_order_relaxed);
             }
@@ -4989,6 +5580,7 @@ static bool tx_drain_paced(vxfec_send_comm_t *comm, uint64_t now_ns)
             break;
 
         if (!req->initial_tail_sent && req->total_bytes == 0u) {
+            tx_maybe_send_bh_probe(req, now_ns);
             if (!tx_spray_sys_range(req, 0u, NULL, 1u, false, false, now_ns)) {
                 tx_fail_req(comm, req, ncclSystemError);
                 continue;
@@ -5135,6 +5727,8 @@ static bool tx_drain_paced(vxfec_send_comm_t *comm, uint64_t now_ns)
             bool was_partial = (req->tx_sys_cursor > 0u || req->tx_proactive_cursor > 0u);
 
             if (req->tx_sys_cursor < req->K && max_pkts > 0u) {
+                if (req->tx_sys_cursor == 0u)
+                    tx_maybe_send_bh_probe(req, now_ns);
                 uint32_t rem_sys = req->K - req->tx_sys_cursor;
                 uint32_t n_sys = (rem_sys > max_pkts) ? max_pkts : rem_sys;
                 uint64_t sent_b = (uint64_t)n_sys * req->sym_T;
@@ -5202,30 +5796,189 @@ static bool tx_drain_paced(vxfec_send_comm_t *comm, uint64_t now_ns)
     return did_work;
 }
 
-static void tx_update_ecn_port_weights(vxfec_tx_slot_t *req, uint32_t reported_mask, uint32_t delta_ce)
+static inline uint32_t ctrl_extract_delay_mask(const vxfec_ctrl_pkt_t *ctrl)
+{
+    if ((ctrl->flags & CTRL_FLAG_DELAY_MASK) == 0u)
+        return 0u;
+    return (ctrl->pkt_type == PKT_HARQ_IR) ? ctrl->dwell_us : ctrl->ir_count;
+}
+
+static uint32_t tx_expand_bucket_mask(const vxfec_send_comm_t *comm, uint32_t raw_mask)
+{
+    if (!comm || raw_mask == 0u || comm->num_ports == 0u)
+        return 0u;
+    uint32_t valid_bits = (comm->num_ports >= 32u) ? ~0u : ((1u << comm->num_ports) - 1u);
+    if (!comm->ibv_ep || comm->ibv_failed)
+        return raw_mask & valid_bits;
+    uint32_t num_buckets = vxfec_ibv_ep_num_qps(comm->ibv_ep);
+    if (num_buckets == 0u || num_buckets >= comm->num_ports)
+        return raw_mask & valid_bits;
+    uint32_t exp = 0u;
+    for (uint32_t q = 0u; q < num_buckets && q < 32u; q++) {
+        if (((raw_mask >> q) & 1u) != 0u) {
+            for (uint32_t p = q; p < comm->num_ports && p < 32u; p += num_buckets)
+                exp |= (1u << p);
+        }
+    }
+    return exp & valid_bits;
+}
+
+/* classify cross-port delay/loss correlation: minority skew = ECMP collision, majority loss/delay = shared incast */
+static void tx_classify_port_congestion(const vxfec_tx_slot_t *req, uint32_t raw_delay_mask, const uint8_t *ctrl_pay,
+                                        size_t pay_len, bool has_loss, uint32_t lost_hint, uint16_t min_loss_delta,
+                                        bool *out_localized_ecmp, bool *out_global_incast)
+{
+    bool loc = false;
+    bool glob = false;
+    const vxfec_send_comm_t *comm = req ? req->comm : NULL;
+    if (!comm || comm->num_ports <= 1u) {
+        if (out_localized_ecmp)
+            *out_localized_ecmp = false;
+        if (out_global_incast) {
+            bool heavy_loss = has_loss && ((req && req->K >= 16u && lost_hint * 12u >= req->K) || (comm && comm->loss_ewma > 0.08));
+            *out_global_incast = heavy_loss;
+        }
+        return;
+    }
+
+    uint32_t valid_bits = (comm->num_ports >= 32u) ? ~0u : ((1u << comm->num_ports) - 1u);
+    uint32_t num_buckets = (comm->ibv_ep != NULL && !comm->ibv_failed)
+                               ? vxfec_ibv_ep_num_qps(comm->ibv_ep)
+                               : ((comm->num_ports <= VXFEC_MAX_PORTS) ? comm->num_ports : VXFEC_MAX_PORTS);
+    uint32_t active_mask = 0u;
+    for (uint32_t q = 0; q < num_buckets; q++) {
+        if (req->tx_qp_pkts[q] > 0u) {
+            for (uint32_t p = q; p < comm->num_ports && p < 32u; p += num_buckets)
+                active_mask |= (1u << p);
+        }
+    }
+    if (active_mask == 0u)
+        active_mask = valid_bits & ~comm->blackhole_mask;
+    if (active_mask == 0u)
+        active_mask = valid_bits;
+    uint32_t active_cnt = (uint32_t)__builtin_popcount(active_mask);
+
+    uint32_t exp_delay = tx_expand_bucket_mask(comm, raw_delay_mask) & active_mask;
+    uint32_t delay_cnt = (uint32_t)__builtin_popcount(exp_delay);
+
+    uint32_t cand_loss = 0u;
+    uint32_t partial_loss = 0u;
+    uint32_t total_sent = 0u;
+    uint32_t total_lost = 0u;
+    bool have_rx_cnts = false;
+    if (has_loss && ctrl_pay != NULL && num_buckets > 1u) {
+        size_t need_bytes =
+            (comm->ibv_ep != NULL && !comm->ibv_failed) ? (sizeof(uint16_t) * VXFEC_IBV_MAX_QPS) : (sizeof(uint16_t) * num_buckets);
+        if (pay_len >= need_bytes) {
+            uint16_t rx_cnts[VXFEC_MAX_PORTS] = {0};
+            memcpy(rx_cnts, ctrl_pay, (size_t)num_buckets * sizeof(uint16_t));
+            have_rx_cnts = true;
+            for (uint32_t q = 0; q < num_buckets; q++) {
+                uint16_t sent_q = req->tx_qp_pkts[q];
+                uint16_t rx_q = rx_cnts[q];
+                uint16_t lost_q = (sent_q > rx_q) ? (uint16_t)(sent_q - rx_q) : 0u;
+                total_sent += sent_q;
+                total_lost += lost_q;
+                if (lost_q >= min_loss_delta) {
+                    for (uint32_t p = q; p < comm->num_ports && p < 32u; p += num_buckets) {
+                        cand_loss |= (1u << p);
+                        if (rx_q > 0u || sent_q < 4u)
+                            partial_loss |= (1u << p);
+                    }
+                }
+            }
+        }
+    }
+    cand_loss &= active_mask;
+    partial_loss &= active_mask;
+    uint32_t loss_cnt = (uint32_t)__builtin_popcount(cand_loss);
+    uint32_t partial_cnt = (uint32_t)__builtin_popcount(partial_loss);
+
+    if (has_loss) {
+        bool widespread_tail_drop = have_rx_cnts && partial_cnt > 0u && partial_cnt * 2u > active_cnt && total_sent >= 16u &&
+                                    total_lost * 12u >= total_sent;
+        if (widespread_tail_drop || (!have_rx_cnts && delay_cnt == 0u && comm->loss_ewma > 0.08))
+            glob = true;
+    }
+
+    if (!glob) {
+        if (delay_cnt > 0u && delay_cnt * 2u <= active_cnt) {
+            loc = true;
+        } else if (loss_cnt > 0u && loss_cnt * 2u <= active_cnt) {
+            loc = true;
+        } else if (delay_cnt == 0u && loss_cnt == 0u && comm->has_nonuniform_weights) {
+            uint32_t live_ports = valid_bits & ~comm->blackhole_mask;
+            uint32_t live_cnt = (uint32_t)__builtin_popcount(live_ports);
+            uint32_t pin_cnt = (uint32_t)__builtin_popcount(comm->loss_evicted_mask & live_ports);
+            if (live_cnt > 1u && pin_cnt > 0u && pin_cnt * 2u <= live_cnt)
+                loc = true;
+        }
+    }
+
+    if (out_localized_ecmp)
+        *out_localized_ecmp = loc;
+    if (out_global_incast)
+        *out_global_incast = glob;
+}
+
+static void tx_update_ecn_delay_port_weights(vxfec_tx_slot_t *req, uint32_t reported_mask, uint32_t delta_ce,
+                                             uint32_t raw_delay_mask)
 {
     vxfec_send_comm_t *comm = req->comm;
     if (!comm || comm->num_ports <= 1u)
         return;
-    uint32_t hot_ports = 0u;
+
+    uint32_t valid_bits = (comm->num_ports >= 32u) ? ~0u : ((1u << comm->num_ports) - 1u);
+    uint32_t exp_delay = tx_expand_bucket_mask(comm, raw_delay_mask);
+    comm->last_delay_port_mask = exp_delay;
+    uint32_t delay_mask = ((exp_delay & valid_bits) == valid_bits) ? 0u : exp_delay;
+
+    uint32_t ecn_hot = 0u;
     if (delta_ce > 0u) {
-        hot_ports = reported_mask & ~req->win_ecn_port_mask;
+        ecn_hot = reported_mask & ~req->win_ecn_port_mask;
         req->win_ecn_port_mask |= reported_mask;
-        if (hot_ports == 0u && (reported_mask & (reported_mask - 1u)) == 0u)
-            hot_ports = reported_mask;
-        if (hot_ports == 0u)
-            return;
-        comm->has_nonuniform_weights = swrr_ring_update(&comm->swrr_ring, hot_ports, 0u, &comm->loss_evicted_mask, 0u, false);
+        if (ecn_hot == 0u && (reported_mask & (reported_mask - 1u)) == 0u)
+            ecn_hot = reported_mask;
+    }
+
+    uint32_t delay_hot = 0u;
+    if (delay_mask != 0u) {
+        delay_hot = delay_mask & ~req->win_delay_port_mask;
+        req->win_delay_port_mask |= delay_mask;
+    }
+
+    if (ecn_hot != 0u || delay_hot != 0u) {
+        comm->has_nonuniform_weights = swrr_ring_update_delay(&comm->swrr_ring, ecn_hot, delay_hot, 0u, &comm->loss_evicted_mask,
+                                                              0u, comm->blackhole_mask, false);
+        comm->blackhole_mask = comm->swrr_ring.blackhole_mask;
         return;
     }
-    if (!comm->has_nonuniform_weights)
+    if (delta_ce > 0u || delay_mask != 0u || req->win_delay_port_mask != 0u || !comm->has_nonuniform_weights)
         return;
-    comm->has_nonuniform_weights = swrr_ring_update(&comm->swrr_ring, 0u, 0u, &comm->loss_evicted_mask, 0u, true);
+    comm->has_nonuniform_weights =
+        swrr_ring_update_delay(&comm->swrr_ring, 0u, 0u, 0u, &comm->loss_evicted_mask, 0u, comm->blackhole_mask, true);
+    comm->blackhole_mask = comm->swrr_ring.blackhole_mask;
 }
 
-/* unified ECN + per-port/per-QP tail-drop loss attribution for RoCEv2 UC and multi-port Clos UDP */
-static void tx_update_port_feedback(vxfec_tx_slot_t *req, uint32_t reported_mask, uint32_t delta_ce, const uint8_t *ctrl_pay,
-                                    size_t pay_len, bool has_loss, uint16_t min_loss_delta)
+static inline bool tx_seq_is_fresh_for_bh(const vxfec_send_comm_t *comm, uint32_t p, uint32_t msg_seq)
+{
+    return (comm->port_bh_since_seq[p] == 0u) || (msg_seq != 0u && seq_before(comm->port_bh_since_seq[p], msg_seq));
+}
+
+static inline bool tx_seq_is_fresh_for_dead(const vxfec_send_comm_t *comm, uint32_t p, uint32_t msg_seq)
+{
+    return (comm->port_dead_seq[p] == 0u) || (msg_seq != 0u && !seq_before(msg_seq, comm->port_dead_seq[p]));
+}
+
+static inline void tx_note_port_revive_seq(vxfec_send_comm_t *comm, uint32_t p, uint32_t rev_seq)
+{
+    if (rev_seq != 0u && (comm->port_revive_seq[p] == 0u || seq_before(comm->port_revive_seq[p], rev_seq)))
+        comm->port_revive_seq[p] = rev_seq;
+}
+
+/* unified ECN, arrival-skew delay, and per-port/per-QP tail-drop attribution for RoCEv2 UC and Clos UDP */
+static void tx_update_port_feedback_delay(vxfec_tx_slot_t *req, uint32_t reported_mask, uint32_t delta_ce, uint32_t raw_delay_mask,
+                                          const uint8_t *ctrl_pay, size_t pay_len, bool has_loss, uint16_t min_loss_delta)
 {
     vxfec_send_comm_t *comm = req->comm;
     if (!comm || comm->num_ports <= 1u)
@@ -5250,69 +6003,191 @@ static void tx_update_port_feedback(vxfec_tx_slot_t *req, uint32_t reported_mask
         }
     }
 
-    uint32_t loss_hot = 0u;
-    uint32_t clean_probed_mask = 0u;
-    if (!has_loss) {
-        uint32_t newly_probed_mask = 0u;
-        for (uint32_t q = 0; q < num_buckets; q++) {
-            uint16_t sent_q = req->tx_qp_pkts[q];
-            if (sent_q > req->win_qp_probed[q] && req->win_qp_lost[q] == 0u) {
-                req->win_qp_probed[q] = sent_q;
-                for (uint32_t p = q; p < comm->num_ports && p < 32u; p += num_buckets)
-                    newly_probed_mask |= (1u << p);
-            }
-        }
-        clean_probed_mask = newly_probed_mask & ~(req->win_ecn_port_mask | reported_mask);
-    } else if (ctrl_pay != NULL && num_buckets > 1u) {
+    uint32_t exp_delay = tx_expand_bucket_mask(comm, raw_delay_mask);
+    comm->last_active_port_mask = active_mask;
+    comm->last_delay_port_mask = (active_mask != 0u) ? (exp_delay & active_mask) : exp_delay;
+    uint32_t delay_mask = (active_mask != 0u && (exp_delay & active_mask) == active_mask) ? 0u : comm->last_delay_port_mask;
+    uint32_t delay_hot = 0u;
+    if (delay_mask != 0u) {
+        delay_hot = delay_mask & ~req->win_delay_port_mask;
+        req->win_delay_port_mask |= delay_mask;
+    }
+
+    uint16_t rx_cnts[VXFEC_MAX_PORTS] = {0};
+    bool have_rx_cnts = false;
+    bool any_bucket_rx = false;
+    if (ctrl_pay != NULL && num_buckets > 1u) {
         size_t need_bytes =
             (comm->ibv_ep != NULL && !comm->ibv_failed) ? (sizeof(uint16_t) * VXFEC_IBV_MAX_QPS) : (sizeof(uint16_t) * num_buckets);
         if (pay_len >= need_bytes) {
-            uint16_t rx_cnts[VXFEC_MAX_PORTS];
             memcpy(rx_cnts, ctrl_pay, (size_t)num_buckets * sizeof(uint16_t));
-
-            uint32_t cand_loss = 0u;
-            uint32_t loss_free_mask = 0u;
+            have_rx_cnts = true;
             for (uint32_t q = 0; q < num_buckets; q++) {
-                uint16_t sent_q = req->tx_qp_pkts[q];
-                uint16_t lost_q = (sent_q > rx_cnts[q]) ? (uint16_t)(sent_q - rx_cnts[q]) : 0u;
-                if (sent_q > req->win_qp_probed[q] && lost_q == 0u && req->win_qp_lost[q] == 0u) {
-                    req->win_qp_probed[q] = sent_q;
-                    for (uint32_t p = q; p < comm->num_ports && p < 32u; p += num_buckets)
-                        loss_free_mask |= (1u << p);
+                if (rx_cnts[q] > 0u) {
+                    any_bucket_rx = true;
+                    break;
                 }
-                if (lost_q > req->win_qp_lost[q] && (uint16_t)(lost_q - req->win_qp_lost[q]) >= min_loss_delta) {
-                    req->win_qp_lost[q] = lost_q;
-                    for (uint32_t p = q; p < comm->num_ports && p < 32u; p += num_buckets)
-                        cand_loss |= (1u << p);
-                }
-            }
-            clean_probed_mask = loss_free_mask & ~(req->win_ecn_port_mask | reported_mask);
-            if (cand_loss != 0u && cand_loss != active_mask) {
-                loss_hot = cand_loss;
-                if (delta_ce == 0u)
-                    atomic_fetch_add_explicit(&vxf_st_tx_cnp_events, 1, memory_order_relaxed);
             }
         }
     }
 
-    uint32_t hot_ports = ecn_hot | loss_hot;
-    if (delta_ce > 0u || has_loss) {
-        if (hot_ports == 0u) {
+    uint32_t skip_clean = req->win_ecn_port_mask | reported_mask | req->win_delay_port_mask | delay_mask;
+    uint32_t loss_hot = 0u;
+    uint32_t clean_probed_mask = 0u;
+    if (!has_loss) {
+        uint32_t newly_probed_mask = 0u;
+        uint32_t bh_revived_mask = 0u;
+        for (uint32_t q = 0; q < num_buckets; q++) {
+            uint16_t sent_q = req->tx_qp_pkts[q];
+            if (have_rx_cnts && sent_q > 0u && rx_cnts[q] == 0u)
+                continue;
+            bool bucket_has_bh = false;
+            for (uint32_t p = q; p < comm->num_ports && p < 32u; p += num_buckets) {
+                if (((comm->blackhole_mask >> p) & 1u) != 0u)
+                    bucket_has_bh = true;
+            }
+            /* blackholed ports require explicit per-port RX confirmation before revival */
+            if (bucket_has_bh && (!have_rx_cnts || rx_cnts[q] == 0u))
+                continue;
+            if (have_rx_cnts && rx_cnts[q] > 0u) {
+                for (uint32_t p = q; p < comm->num_ports && p < 32u; p += num_buckets) {
+                    if (((comm->blackhole_mask >> p) & 1u) != 0u) {
+                        if (tx_seq_is_fresh_for_bh(comm, p, req->msg_seq)) {
+                            comm->port_dead_streak[p] = 0u;
+                            comm->port_bh_since_seq[p] = 0u;
+                            tx_note_port_revive_seq(comm, p, req->msg_seq);
+                            bh_revived_mask |= (1u << p);
+                        }
+                    } else if (tx_seq_is_fresh_for_dead(comm, p, req->msg_seq)) {
+                        comm->port_dead_streak[p] = 0u;
+                        tx_note_port_revive_seq(comm, p, req->msg_seq);
+                    }
+                }
+            }
+            if (sent_q > req->win_qp_probed[q] && req->win_qp_lost[q] == 0u) {
+                req->win_qp_probed[q] = sent_q;
+                for (uint32_t p = q; p < comm->num_ports && p < 32u; p += num_buckets) {
+                    bool is_bh = (((comm->blackhole_mask >> p) & 1u) != 0u);
+                    if (!is_bh || ((bh_revived_mask >> p) & 1u) != 0u)
+                        newly_probed_mask |= (1u << p);
+                    if (!is_bh && tx_seq_is_fresh_for_dead(comm, p, req->msg_seq))
+                        comm->port_dead_streak[p] = 0u;
+                }
+            }
+        }
+        comm->blackhole_mask &= ~bh_revived_mask;
+        clean_probed_mask = (newly_probed_mask & ~skip_clean) & ~comm->blackhole_mask;
+    } else if (have_rx_cnts) {
+        uint32_t cand_loss = 0u;
+        uint32_t loss_free_mask = 0u;
+        for (uint32_t q = 0; q < num_buckets; q++) {
+            uint16_t sent_q = req->tx_qp_pkts[q];
+            uint16_t rx_q = rx_cnts[q];
+            uint16_t lost_q = (sent_q > rx_q) ? (uint16_t)(sent_q - rx_q) : 0u;
+            uint16_t prev_lost_q = req->win_qp_lost[q];
+            if (rx_q > 0u) {
+                for (uint32_t p = q; p < comm->num_ports && p < 32u; p += num_buckets) {
+                    if (((comm->blackhole_mask >> p) & 1u) != 0u) {
+                        if (tx_seq_is_fresh_for_bh(comm, p, req->msg_seq)) {
+                            comm->port_dead_streak[p] = 0u;
+                            comm->port_bh_since_seq[p] = 0u;
+                            tx_note_port_revive_seq(comm, p, req->msg_seq);
+                            comm->blackhole_mask &= ~(1u << p);
+                        }
+                    } else if (tx_seq_is_fresh_for_dead(comm, p, req->msg_seq)) {
+                        comm->port_dead_streak[p] = 0u;
+                        tx_note_port_revive_seq(comm, p, req->msg_seq);
+                    }
+                }
+            }
+            if (sent_q > req->win_qp_probed[q] && lost_q == 0u && prev_lost_q == 0u) {
+                req->win_qp_probed[q] = sent_q;
+                for (uint32_t p = q; p < comm->num_ports && p < 32u; p += num_buckets) {
+                    if (((comm->blackhole_mask >> p) & 1u) == 0u)
+                        loss_free_mask |= (1u << p);
+                }
+            }
+            if (lost_q > prev_lost_q && (uint16_t)(lost_q - prev_lost_q) >= min_loss_delta) {
+                req->win_qp_lost[q] = lost_q;
+                for (uint32_t p = q; p < comm->num_ports && p < 32u; p += num_buckets) {
+                    cand_loss |= (1u << p);
+                    bool fresh_after_revive = (comm->port_revive_seq[p] == 0u) ||
+                                              (req->msg_seq != 0u && seq_before(comm->port_revive_seq[p], req->msg_seq));
+                    if (prev_lost_q == 0u && rx_q == 0u && any_bucket_rx && fresh_after_revive &&
+                        comm->port_dead_streak[p] < 255u) {
+                        comm->port_dead_streak[p]++;
+                        if (comm->port_dead_seq[p] == 0u || seq_before(comm->port_dead_seq[p], req->msg_seq))
+                            comm->port_dead_seq[p] = req->msg_seq;
+                    }
+                }
+            }
+        }
+        clean_probed_mask = (loss_free_mask & ~skip_clean) & ~comm->blackhole_mask;
+        if (cand_loss != 0u && cand_loss != active_mask) {
+            loss_hot = cand_loss;
+            if ((comm->features & VXFEC_HELLO_PATH_PROBE) != 0u) {
+                uint32_t ev_epoch = 0u;
+                for (uint32_t p = 0; p < comm->num_ports && p < 32u; p++) {
+                    if (((loss_hot >> p) & 1u) != 0u && comm->port_dead_streak[p] >= 3u) {
+                        uint32_t cand_bh = comm->blackhole_mask | (1u << p);
+                        if ((uint32_t)__builtin_popcount(cand_bh) < comm->num_ports) {
+                            if (((comm->blackhole_mask >> p) & 1u) == 0u) {
+                                if (ev_epoch == 0u) {
+                                    if (++comm->next_bh_epoch == 0u)
+                                        comm->next_bh_epoch = 1u;
+                                    ev_epoch = comm->next_bh_epoch;
+                                }
+                                comm->port_bh_epoch[p] = ev_epoch;
+                                uint32_t bh_seq = req->msg_seq;
+                                if (comm->next_msg_seq != 0u) {
+                                    uint32_t last_issued = (comm->next_msg_seq == 1u) ? UINT32_MAX : (comm->next_msg_seq - 1u);
+                                    if (bh_seq != 0u && seq_before(bh_seq, last_issued))
+                                        bh_seq = last_issued;
+                                }
+                                comm->port_bh_since_seq[p] = bh_seq;
+                            }
+                            comm->blackhole_mask = cand_bh;
+                        }
+                    }
+                }
+            }
+            if (delta_ce == 0u)
+                atomic_fetch_add_explicit(&vxf_st_tx_cnp_events, 1, memory_order_relaxed);
+        }
+    }
+
+    uint32_t hot_ports = ecn_hot | delay_hot | loss_hot;
+    bool had_delay = (delay_mask != 0u || req->win_delay_port_mask != 0u);
+    bool bh_dirty = (comm->blackhole_mask != comm->swrr_ring.blackhole_mask);
+    if (delta_ce > 0u || has_loss || had_delay || bh_dirty) {
+        if (hot_ports == 0u && !bh_dirty) {
             if (comm->has_nonuniform_weights && (clean_probed_mask & comm->loss_evicted_mask) != 0u) {
-                comm->has_nonuniform_weights =
-                    swrr_ring_update(&comm->swrr_ring, 0u, 0u, &comm->loss_evicted_mask, clean_probed_mask, false);
+                comm->has_nonuniform_weights = swrr_ring_update_delay(&comm->swrr_ring, 0u, 0u, 0u, &comm->loss_evicted_mask,
+                                                                      clean_probed_mask, comm->blackhole_mask, false);
+                comm->blackhole_mask = comm->swrr_ring.blackhole_mask;
             }
             return;
         }
         comm->has_nonuniform_weights =
-            swrr_ring_update(&comm->swrr_ring, ecn_hot, loss_hot, &comm->loss_evicted_mask, clean_probed_mask, false);
+            swrr_ring_update_delay(&comm->swrr_ring, ecn_hot, delay_hot, loss_hot, &comm->loss_evicted_mask, clean_probed_mask,
+                                   comm->blackhole_mask, !has_loss && delta_ce == 0u && !had_delay);
+        comm->blackhole_mask = comm->swrr_ring.blackhole_mask;
         return;
     }
 
     if (!comm->has_nonuniform_weights)
         return;
 
-    comm->has_nonuniform_weights = swrr_ring_update(&comm->swrr_ring, 0u, 0u, &comm->loss_evicted_mask, clean_probed_mask, true);
+    comm->has_nonuniform_weights = swrr_ring_update_delay(&comm->swrr_ring, 0u, 0u, 0u, &comm->loss_evicted_mask, clean_probed_mask,
+                                                          comm->blackhole_mask, true);
+    comm->blackhole_mask = comm->swrr_ring.blackhole_mask;
+}
+
+static inline __attribute__((unused)) void tx_update_port_feedback(vxfec_tx_slot_t *req, uint32_t reported_mask, uint32_t delta_ce,
+                                                                   const uint8_t *ctrl_pay, size_t pay_len, bool has_loss,
+                                                                   uint16_t min_loss_delta)
+{
+    tx_update_port_feedback_delay(req, reported_mask, delta_ce, 0u, ctrl_pay, pay_len, has_loss, min_loss_delta);
 }
 
 /* seed retry RTT from first cold-flight feedback while leaving congestion control to probe/DONE samples */
@@ -5568,11 +6443,95 @@ bool vxf_progress_send_comm(vxfec_send_comm_t *comm)
             tx_handle_rdma_cts(comm, ctrl_buf, (size_t)n);
             continue;
         }
+        if (ctrl.pkt_type == PKT_PATH_PROBE_ACK) {
+            uint32_t rx_mask = tx_expand_bucket_mask(comm, ctrl.ecn_port_mask);
+            if (rx_mask != 0u && ctrl.msg_seq != 0u) {
+                uint32_t revive = 0u;
+                for (uint32_t p = 0u; p < comm->num_ports && p < 32u; p++) {
+                    if (((rx_mask >> p) & 1u) != 0u && ((comm->blackhole_mask >> p) & 1u) != 0u &&
+                        comm->port_bh_epoch[p] == ctrl.msg_seq) {
+                        uint32_t rev_seq = comm->port_bh_since_seq[p];
+                        if (comm->next_msg_seq != 0u) {
+                            uint32_t last_issued = (comm->next_msg_seq == 1u) ? UINT32_MAX : (comm->next_msg_seq - 1u);
+                            if (rev_seq == 0u || seq_before(rev_seq, last_issued))
+                                rev_seq = last_issued;
+                        }
+                        comm->port_dead_streak[p] = 0u;
+                        comm->port_bh_since_seq[p] = 0u;
+                        tx_note_port_revive_seq(comm, p, rev_seq);
+                        revive |= (1u << p);
+                    }
+                }
+                if (revive != 0u) {
+                    comm->blackhole_mask &= ~revive;
+                    comm->has_nonuniform_weights = swrr_ring_update_delay(&comm->swrr_ring, 0u, 0u, 0u, &comm->loss_evicted_mask,
+                                                                          0u, comm->blackhole_mask, false);
+                    comm->blackhole_mask = comm->swrr_ring.blackhole_mask;
+                }
+            }
+            continue;
+        }
 
         vxfec_tx_slot_t *req = tx_hash_lookup(comm, ctrl.msg_seq);
         if (!req || req->done) {
             if (ctrl.pkt_type == PKT_ERR) {
                 tx_ack_abort_locked(comm, ctrl.msg_seq, ctrl.tag);
+            } else if (ctrl.pkt_type == PKT_DONE && ctrl.msg_seq != 0u) {
+                bool updated_hist = false;
+                for (uint32_t hi = 0u; hi < comm->ewma_hist_cnt; hi++) {
+                    uint32_t idx = (comm->ewma_hist_head + hi) & (VXFEC_TX_WIRE_SLOTS - 1u);
+                    if (comm->ewma_hist[idx].msg_seq == ctrl.msg_seq) {
+                        if (ctrl.esi < comm->ewma_hist[idx].lost && comm->ewma_hist[idx].k > 0u) {
+                            comm->ewma_hist[idx].lost = ctrl.esi;
+                            updated_hist = true;
+                        }
+                        break;
+                    }
+                }
+                if (updated_hist) {
+                    double e = comm->ewma_hist_base;
+                    for (uint32_t hi = 0u; hi < comm->ewma_hist_cnt; hi++) {
+                        uint32_t idx = (comm->ewma_hist_head + hi) & (VXFEC_TX_WIRE_SLOTS - 1u);
+                        e = harq_ewma_update(e, comm->ewma_hist[idx].k, comm->ewma_hist[idx].lost, 0.20);
+                    }
+                    comm->loss_ewma = e;
+                }
+                uint32_t r_idx = ctrl.msg_seq & (VXFEC_TX_WIRE_SLOTS - 1u);
+                if (comm->retired_done_seq[r_idx] == ctrl.msg_seq) {
+                    uint32_t late_raw = ctrl_extract_delay_mask(&ctrl);
+                    if (late_raw != 0u && comm->num_ports > 1u) {
+                        uint32_t valid_bits = (comm->num_ports >= 32u) ? ~0u : ((1u << comm->num_ports) - 1u);
+                        uint32_t late_mask = tx_expand_bucket_mask(comm, late_raw) & valid_bits;
+                        uint32_t newly_delayed = late_mask & ~comm->retired_delay_mask[r_idx];
+                        bool revived_bh = false;
+                        for (uint32_t p = 0u; p < comm->num_ports && p < 32u; p++) {
+                            if (((newly_delayed >> p) & 1u) == 0u)
+                                continue;
+                            if (((comm->blackhole_mask >> p) & 1u) != 0u) {
+                                if (comm->port_bh_since_seq[p] != 0u && seq_before(comm->port_bh_since_seq[p], ctrl.msg_seq)) {
+                                    comm->port_dead_streak[p] = 0u;
+                                    comm->port_bh_since_seq[p] = 0u;
+                                    tx_note_port_revive_seq(comm, p, ctrl.msg_seq);
+                                    comm->blackhole_mask &= ~(1u << p);
+                                    revived_bh = true;
+                                }
+                            } else if (comm->port_dead_seq[p] == 0u || !seq_before(ctrl.msg_seq, comm->port_dead_seq[p])) {
+                                comm->port_dead_streak[p] = 0u;
+                                tx_note_port_revive_seq(comm, p, ctrl.msg_seq);
+                            }
+                        }
+                        uint32_t late_hot = newly_delayed;
+                        if ((comm->retired_delay_mask[r_idx] | late_hot) == valid_bits)
+                            late_hot = 0u;
+                        comm->retired_delay_mask[r_idx] |= newly_delayed;
+                        if (late_hot != 0u || revived_bh) {
+                            comm->last_delay_port_mask = late_mask;
+                            comm->has_nonuniform_weights = swrr_ring_update_delay(
+                                &comm->swrr_ring, 0u, late_hot, 0u, &comm->loss_evicted_mask, 0u, comm->blackhole_mask, false);
+                            comm->blackhole_mask = comm->swrr_ring.blackhole_mask;
+                        }
+                    }
+                }
             } else if (ctrl.pkt_type != PKT_DONE) {
                 for (uint32_t a = 0; a < VXFEC_ABORT_RING; a++) {
                     if (comm->tx_aborts[a].msg_seq == ctrl.msg_seq && comm->tx_aborts[a].tag == ctrl.tag &&
@@ -5585,6 +6544,7 @@ bool vxf_progress_send_comm(vxfec_send_comm_t *comm)
             continue;
         }
 
+        uint32_t ctrl_delay_mask = ctrl_extract_delay_mask(&ctrl);
         if (ctrl.pkt_type == PKT_WIN_ACK) {
             uint32_t init_sent = req->tx_sys_cursor + req->tx_proactive_cursor;
             uint32_t init_clear = (ctrl.esi < init_sent) ? ctrl.esi : init_sent;
@@ -5603,6 +6563,9 @@ bool vxf_progress_send_comm(vxfec_send_comm_t *comm)
             }
 
             if (newly_rx > 0u) {
+                if (ctrl.rx_pkts > req->prog_rx_pkts)
+                    req->prog_rx_pkts = ctrl.rx_pkts;
+                comm->last_rx_progress_ns = now_ns;
                 uint32_t delta_ce = (ctrl.ecn_ce_pkts > req->win_ecn_ce) ? (ctrl.ecn_ce_pkts - req->win_ecn_ce) : 0u;
                 req->win_rx_pkts = ctrl.rx_pkts;
                 req->win_ecn_ce += delta_ce;
@@ -5622,12 +6585,15 @@ bool vxf_progress_send_comm(vxfec_send_comm_t *comm)
                 /* once SWRR has deflected off hot ports, <= 3.1% marks from weight=1 probes pin the hot port without throttling
                  * clean spines */
                 uint32_t pacer_ce = (comm->has_nonuniform_weights && newly_rx >= 32u && delta_ce * 32u <= newly_rx) ? 0u : delta_ce;
-                if (harq_pacer_on_ack_at(&comm->pacer, acked_b, rtt_ns, newly_rx, pacer_ce, now_ns))
+                bool loc_ecmp = false, glob_incast = false;
+                tx_classify_port_congestion(req, ctrl_delay_mask, NULL, 0u, false, 0u, 1u, &loc_ecmp, &glob_incast);
+                if (harq_pacer_on_ack_mp(&comm->pacer, acked_b, rtt_ns, newly_rx, pacer_ce, loc_ecmp, glob_incast, now_ns))
                     atomic_fetch_add_explicit(&vxf_st_tx_cnp_events, 1, memory_order_relaxed);
                 tx_bootstrap_srtt(req, now_ns);
-                tx_update_ecn_port_weights(req, ctrl.ecn_port_mask, delta_ce);
+                tx_update_ecn_delay_port_weights(req, ctrl.ecn_port_mask, delta_ce, ctrl_delay_mask);
             }
         } else if (ctrl.pkt_type == PKT_DONE) {
+            comm->last_rx_progress_ns = now_ns;
             tx_release_req_inflight(comm, req);
 
             uint64_t rtt_ns = 0u;
@@ -5642,22 +6608,46 @@ bool vxf_progress_send_comm(vxfec_send_comm_t *comm)
             uint32_t delta_rx = (raw_rx > req->win_rx_pkts) ? (raw_rx - req->win_rx_pkts) : 0u;
             uint32_t pacer_ce = (comm->has_nonuniform_weights && delta_rx >= 32u && delta_ce * 32u <= delta_rx) ? 0u : delta_ce;
             uint64_t rem_acked_b = (req->total_bytes > req->win_acked_bytes) ? (req->total_bytes - req->win_acked_bytes) : 0u;
-            if (rem_acked_b > 0u || pacer_ce > 0u || rtt_ns > 0u || req->win_rx_pkts == 0u) {
-                if (harq_pacer_on_ack_at(&comm->pacer, rem_acked_b, rtt_ns, delta_rx ? delta_rx : 1u, pacer_ce, now_ns))
-                    atomic_fetch_add_explicit(&vxf_st_tx_cnp_events, 1, memory_order_relaxed);
-            }
             uint32_t sum_tx_pkts = 0u;
             for (uint32_t q = 0; q < VXFEC_MAX_PORTS; q++)
                 sum_tx_pkts += req->tx_qp_pkts[q];
-            bool any_pkt_lost = (ctrl.esi > 0u) || (((ctrl.flags & 1u) != 0u) && sum_tx_pkts > raw_rx);
-            if (delta_rx > 0u || delta_ce > 0u || any_pkt_lost) {
-                size_t pay_len = (size_t)n - sizeof(ctrl);
-                uint16_t min_loss = ((ctrl.flags & 1u) != 0u) ? 1u : 2u;
-                tx_update_port_feedback(req, ctrl.ecn_port_mask, delta_ce, (pay_len > 0u) ? (ctrl_buf + sizeof(ctrl)) : NULL,
-                                        pay_len, any_pkt_lost, min_loss);
+            bool any_pkt_lost = (ctrl.esi > 0u) || (((ctrl.flags & CTRL_FLAG_TAIL_SEEN) != 0u) && sum_tx_pkts > raw_rx);
+            size_t pay_len = (size_t)n - sizeof(ctrl);
+            const uint8_t *done_pay = (pay_len > 0u) ? (ctrl_buf + sizeof(ctrl)) : NULL;
+            uint16_t min_loss = ((ctrl.flags & CTRL_FLAG_TAIL_SEEN) != 0u) ? 1u : 2u;
+            bool loc_ecmp = false, glob_incast = false;
+            tx_classify_port_congestion(req, ctrl_delay_mask, done_pay, pay_len, any_pkt_lost, ctrl.esi, min_loss, &loc_ecmp,
+                                        &glob_incast);
+            if (rem_acked_b > 0u || pacer_ce > 0u || rtt_ns > 0u || req->win_rx_pkts == 0u) {
+                if (harq_pacer_on_ack_mp(&comm->pacer, rem_acked_b, rtt_ns, delta_rx ? delta_rx : 1u, pacer_ce, loc_ecmp,
+                                         glob_incast, now_ns))
+                    atomic_fetch_add_explicit(&vxf_st_tx_cnp_events, 1, memory_order_relaxed);
             }
+            if (delta_rx > 0u || delta_ce > 0u || any_pkt_lost || ctrl_delay_mask != 0u)
+                tx_update_port_feedback_delay(req, ctrl.ecn_port_mask, delta_ce, ctrl_delay_mask, done_pay, pay_len, any_pkt_lost,
+                                              min_loss);
 
-            comm->loss_ewma = harq_ewma_update(comm->loss_ewma, ctrl.K, ctrl.esi, 0.20);
+            double pre_ewma = comm->loss_ewma;
+            comm->loss_ewma = harq_ewma_update(pre_ewma, ctrl.K, ctrl.esi, 0.20);
+            if (ctrl.K > 0u) {
+                if (comm->ewma_hist_cnt == 0u) {
+                    comm->ewma_hist_base = pre_ewma;
+                } else if (comm->ewma_hist_cnt == VXFEC_TX_WIRE_SLOTS) {
+                    const vxfec_ewma_hist_t *oldest = &comm->ewma_hist[comm->ewma_hist_head];
+                    comm->ewma_hist_base = harq_ewma_update(comm->ewma_hist_base, oldest->k, oldest->lost, 0.20);
+                    comm->ewma_hist_head = (comm->ewma_hist_head + 1u) & (VXFEC_TX_WIRE_SLOTS - 1u);
+                    comm->ewma_hist_cnt--;
+                }
+                uint32_t h_slot = (comm->ewma_hist_head + comm->ewma_hist_cnt++) & (VXFEC_TX_WIRE_SLOTS - 1u);
+                comm->ewma_hist[h_slot].msg_seq = req->msg_seq;
+                comm->ewma_hist[h_slot].k = ctrl.K;
+                comm->ewma_hist[h_slot].lost = (ctrl.esi > ctrl.K) ? ctrl.K : ctrl.esi;
+            }
+            if (req->msg_seq != 0u) {
+                uint32_t r_idx = req->msg_seq & (VXFEC_TX_WIRE_SLOTS - 1u);
+                comm->retired_done_seq[r_idx] = req->msg_seq;
+                comm->retired_delay_mask[r_idx] = req->win_delay_port_mask;
+            }
 
             vxfec_tx_user_req_t *ureq = req->parent;
             tx_deactivate_slot(comm, req, true);
@@ -5683,19 +6673,50 @@ bool vxf_progress_send_comm(vxfec_send_comm_t *comm)
         } else if (ctrl.pkt_type == PKT_SACK) {
             if (!req->initial_tail_sent)
                 continue;
+            bool made_progress = (ctrl.rx_pkts > req->prog_rx_pkts);
+            if (made_progress) {
+                req->prog_rx_pkts = ctrl.rx_pkts;
+                comm->last_rx_progress_ns = now_ns;
+            }
+            bool first_fb = !req->retx_or_ir_sent;
+            uint64_t fb_rtt_ns = 0u;
+            if (first_fb && req->burst_end_tx_ns > 0u && now_ns > req->burst_end_tx_ns) {
+                uint64_t raw_rtt = now_ns - req->burst_end_tx_ns;
+                uint64_t dwell_ns = (uint64_t)ctrl.dwell_us * 1000ULL;
+                fb_rtt_ns = (raw_rtt > dwell_ns) ? (raw_rtt - dwell_ns) : 1000ULL;
+            }
             uint32_t delta_ce = (ctrl.ecn_ce_pkts > req->win_ecn_ce) ? (ctrl.ecn_ce_pkts - req->win_ecn_ce) : 0u;
             req->win_ecn_ce += delta_ce;
             size_t pay_len = (size_t)n - sizeof(ctrl);
             size_t sack_b = (size_t)(ctrl.sack_cnt > VXFEC_SACK_MAX ? VXFEC_SACK_MAX : ctrl.sack_cnt) * sizeof(uint32_t);
             const uint8_t *port_pay = (pay_len > sack_b) ? (ctrl_buf + sizeof(ctrl) + sack_b) : NULL;
             size_t port_pay_len = (pay_len > sack_b) ? (pay_len - sack_b) : 0u;
-            if (tx_queue_sack(req, ctrl.sack_cnt, ctrl_buf + sizeof(ctrl), pay_len, now_ns))
-                tx_update_port_feedback(req, ctrl.ecn_port_mask, delta_ce, port_pay, port_pay_len, true, 1u);
-            else if (delta_ce > 0u)
-                tx_update_ecn_port_weights(req, ctrl.ecn_port_mask, delta_ce);
+            if (tx_queue_sack(req, ctrl.sack_cnt, ctrl_buf + sizeof(ctrl), pay_len, now_ns)) {
+                bool loc_ecmp = false, glob_incast = false;
+                if ((first_fb && (fb_rtt_ns > 0u || delta_ce > 0u)) || (!first_fb && !made_progress)) {
+                    tx_classify_port_congestion(req, ctrl_delay_mask, port_pay, port_pay_len, true, ctrl.sack_cnt, 1u, &loc_ecmp,
+                                                &glob_incast);
+                }
+                if (first_fb && (fb_rtt_ns > 0u || delta_ce > 0u)) {
+                    uint32_t fb_rx = (ctrl.rx_pkts > req->win_rx_pkts) ? (ctrl.rx_pkts - req->win_rx_pkts) : 1u;
+                    if (harq_pacer_on_ack_mp(&comm->pacer, 0u, fb_rtt_ns, fb_rx, delta_ce, loc_ecmp, glob_incast, now_ns))
+                        atomic_fetch_add_explicit(&vxf_st_tx_cnp_events, 1, memory_order_relaxed);
+                } else if (!first_fb && !made_progress && glob_incast) {
+                    if (harq_pacer_on_stall_loss(&comm->pacer, now_ns))
+                        atomic_fetch_add_explicit(&vxf_st_tx_cnp_events, 1, memory_order_relaxed);
+                }
+                tx_update_port_feedback_delay(req, ctrl.ecn_port_mask, delta_ce, ctrl_delay_mask, port_pay, port_pay_len, true, 1u);
+            } else if (delta_ce > 0u || ctrl_delay_mask != 0u) {
+                tx_update_ecn_delay_port_weights(req, ctrl.ecn_port_mask, delta_ce, ctrl_delay_mask);
+            }
         } else if (ctrl.pkt_type == PKT_HARQ_IR) {
             if (!req->initial_tail_sent)
                 continue;
+            bool made_progress = (ctrl.rx_pkts > req->prog_rx_pkts);
+            if (made_progress) {
+                req->prog_rx_pkts = ctrl.rx_pkts;
+                comm->last_rx_progress_ns = now_ns;
+            }
             uint32_t delta_ce = (ctrl.ecn_ce_pkts > req->win_ecn_ce) ? (ctrl.ecn_ce_pkts - req->win_ecn_ce) : 0u;
             req->win_ecn_ce += delta_ce;
             size_t pay_len = (size_t)n - sizeof(ctrl);
@@ -5705,8 +6726,32 @@ bool vxf_progress_send_comm(vxfec_send_comm_t *comm)
                           codec_flag == req->last_ir_ctrl_codec &&
                           tx_recovery_in_flight(comm, req->ir_rem, req->last_ir_tx_ns, now_ns);
             if (!is_dup) {
-                tx_update_port_feedback(req, ctrl.ecn_port_mask, delta_ce, (pay_len > 0u) ? (ctrl_buf + sizeof(ctrl)) : NULL,
-                                        pay_len, true, 1u);
+                bool first_fb = !req->retx_or_ir_sent;
+                const uint8_t *ir_pay = (pay_len > 0u) ? (ctrl_buf + sizeof(ctrl)) : NULL;
+                if (first_fb && req->burst_end_tx_ns > 0u && now_ns > req->burst_end_tx_ns) {
+                    uint32_t ir_dwell_us = ((ctrl.flags & CTRL_FLAG_DELAY_MASK) != 0u) ? (uint32_t)ctrl.sack_cnt : ctrl.dwell_us;
+                    uint64_t raw_rtt = now_ns - req->burst_end_tx_ns;
+                    uint64_t dwell_ns = (uint64_t)ir_dwell_us * 1000ULL;
+                    uint64_t fb_rtt_ns = (raw_rtt > dwell_ns) ? (raw_rtt - dwell_ns) : 1000ULL;
+                    uint32_t ir_slack = wire_flags_ir_slack(codec_flag, req->K);
+                    uint32_t ir_need = (count > ir_slack) ? (count - ir_slack) : 1u;
+                    uint32_t tx_init = req->tx_sys_cursor + req->tx_proactive_cursor;
+                    uint32_t rx_deficit = (ctrl.rx_pkts > 0u && tx_init > ctrl.rx_pkts) ? (tx_init - ctrl.rx_pkts) : 0u;
+                    uint32_t est_lost = (rx_deficit > ir_need) ? rx_deficit : ir_need;
+                    bool loc_ecmp = false, glob_incast = false;
+                    tx_classify_port_congestion(req, ctrl_delay_mask, ir_pay, pay_len, true, est_lost, 1u, &loc_ecmp, &glob_incast);
+                    uint32_t fb_rx = (ctrl.rx_pkts > req->win_rx_pkts) ? (ctrl.rx_pkts - req->win_rx_pkts) : 1u;
+                    if (harq_pacer_on_ack_mp(&comm->pacer, 0u, fb_rtt_ns, fb_rx, delta_ce, loc_ecmp, glob_incast, now_ns))
+                        atomic_fetch_add_explicit(&vxf_st_tx_cnp_events, 1, memory_order_relaxed);
+                } else if (!first_fb && !made_progress) {
+                    uint32_t ir_slack = wire_flags_ir_slack(codec_flag, req->K);
+                    uint32_t ir_need = (count > ir_slack) ? (count - ir_slack) : 1u;
+                    bool loc_ecmp = false, glob_incast = false;
+                    tx_classify_port_congestion(req, ctrl_delay_mask, ir_pay, pay_len, true, ir_need, 1u, &loc_ecmp, &glob_incast);
+                    if (glob_incast && harq_pacer_on_stall_loss(&comm->pacer, now_ns))
+                        atomic_fetch_add_explicit(&vxf_st_tx_cnp_events, 1, memory_order_relaxed);
+                }
+                tx_update_port_feedback_delay(req, ctrl.ecn_port_mask, delta_ce, ctrl_delay_mask, ir_pay, pay_len, true, 1u);
                 tx_bootstrap_srtt(req, now_ns);
                 uint32_t start = (ctrl.esi >= req->next_rep_esi) ? ctrl.esi : req->next_rep_esi;
                 uint32_t proactive_end = req->K + req->proactive_target;
@@ -5732,8 +6777,8 @@ bool vxf_progress_send_comm(vxfec_send_comm_t *comm)
                 req->last_ir_ctrl_codec = codec_flag;
                 req->need_recovery_tail = true;
                 req->retx_or_ir_sent = true;
-            } else if (delta_ce > 0u) {
-                tx_update_ecn_port_weights(req, ctrl.ecn_port_mask, delta_ce);
+            } else if (delta_ce > 0u || ctrl_delay_mask != 0u) {
+                tx_update_ecn_delay_port_weights(req, ctrl.ecn_port_mask, delta_ce, ctrl_delay_mask);
             }
         } else if (ctrl.pkt_type == PKT_GBN_NACK) {
             if (!req->initial_tail_sent)
@@ -5751,13 +6796,28 @@ bool vxf_progress_send_comm(vxfec_send_comm_t *comm)
 
     uint64_t pre_spawn_mask = comm->active_tx_mask;
     tx_spawn_ready_generations(comm);
-    if (comm->active_tx_mask != pre_spawn_mask)
+    if (comm->active_tx_mask != pre_spawn_mask) {
         did_work = true;
+        if (pre_spawn_mask == 0u && comm->active_tx_mask != 0u)
+            comm->last_rx_progress_ns = now_ns;
+    }
+    if (comm->active_tx_mask == 0u)
+        comm->last_rx_progress_ns = 0u;
     if (tx_drain_paced(comm, now_ns))
         did_work = true;
     now_ns = mono_ns();
 
     uint64_t rto_ns = tx_tail_rto_ns(comm);
+    /* time failover probes from last confirmed RX delivery progress, even if recovery tails keep resetting last_tail_ns */
+    if (comm->blackhole_mask != 0u && comm->active_tx_mask != 0u) {
+        if (comm->last_rx_progress_ns == 0u)
+            comm->last_rx_progress_ns = now_ns;
+        if (now_ns > comm->last_rx_progress_ns && (now_ns - comm->last_rx_progress_ns) > rto_ns &&
+            (comm->last_bh_probe_ns == 0u || (now_ns > comm->last_bh_probe_ns && (now_ns - comm->last_bh_probe_ns) >= rto_ns))) {
+            tx_maybe_send_bh_probe_ex(comm, NULL, true, now_ns);
+        }
+    }
+
     uint64_t rm = comm->active_tx_mask;
     while (rm) {
         uint32_t s = (uint32_t)__builtin_ctzll(rm);
@@ -6088,6 +7148,7 @@ ncclResult_t vxf_irecv(void *recvComm, int n, void **data, int *sizes, int *tags
                 if (tok == 0u)
                     tok = 1u;
                 comm->next_cts_token[rslot] = tok;
+                rx_invalidate_rdma_done_token(comm, rslot, tok);
                 size_t sub_off = (size_t)((uintptr_t)data[0] - (uintptr_t)mr->base_ptr);
                 req->cts_token = tok;
                 req->rdma_cts_sent = true;
