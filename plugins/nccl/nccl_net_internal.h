@@ -65,6 +65,7 @@ _Static_assert(VXFEC_RX_IBV_REP_SLOTS <= 256u, "VXFEC_RX_IBV_REP_SLOTS must fit 
 #define VXFEC_SACK_MAX 64u
 #define VXFEC_DONE_RING 4096u
 #define VXFEC_BATCH_PKTS 512u
+#define VXFEC_SYS_SUBBATCH_PKTS 64u
 #define VXFEC_UDP_TX_BATCH 128u
 #define VXFEC_UDP_SYS_TX_BATCH 512u
 #define VXFEC_RX_BATCH 64u
@@ -84,11 +85,13 @@ _Static_assert(VXFEC_RX_IBV_REP_SLOTS <= 256u, "VXFEC_RX_IBV_REP_SLOTS must fit 
 #define VXFEC_HELLO_SLICE 0x04u
 #define VXFEC_HELLO_CONFIRM 0x08u
 #define VXFEC_HELLO_RDMA_REPAIR 0x10u
+#define VXFEC_HELLO_PATH_PROBE 0x20u
 #ifdef NANORQ_HAS_GF2_MODE
-#define VXFEC_LOCAL_FEATURES (VXFEC_HELLO_GF2 | VXFEC_HELLO_SLICE)
+#define VXFEC_LEGACY_LOCAL_FEATURES (VXFEC_HELLO_GF2 | VXFEC_HELLO_SLICE)
 #else
-#define VXFEC_LOCAL_FEATURES VXFEC_HELLO_SLICE
+#define VXFEC_LEGACY_LOCAL_FEATURES VXFEC_HELLO_SLICE
 #endif
+#define VXFEC_LOCAL_FEATURES (VXFEC_LEGACY_LOCAL_FEATURES | VXFEC_HELLO_PATH_PROBE)
 #define VXFEC_VERBS_FEATURES (VXFEC_LOCAL_FEATURES | VXFEC_HELLO_RDMA_REPAIR)
 #define VXFEC_CONN_TIMEOUT_NS (30ULL * 1000000000ULL)
 
@@ -103,6 +106,7 @@ _Static_assert(VXFEC_RX_IBV_REP_SLOTS <= 256u, "VXFEC_RX_IBV_REP_SLOTS must fit 
 #define VXFEC_ABORT_RING 64u
 #define VXFEC_CTS_RING 128u
 #define VXFEC_LISTEN_TOMBSTONES 256u
+#define VXFEC_RECENT_DONE_CACHE 64u
 
 _Static_assert(NCCL_NET_MAX_REQUESTS <= 64, "NCCL_NET_MAX_REQUESTS must fit in 6-bit RDMA imm_data rslot");
 _Static_assert((VXFEC_CTS_RING & (VXFEC_CTS_RING - 1u)) == 0u && VXFEC_CTS_RING >= NCCL_NET_MAX_REQUESTS,
@@ -121,6 +125,8 @@ enum {
     PKT_WIN_ACK = 10,
     PKT_RDMA_CTS = 11,
     PKT_RDMA_GEN = 12,
+    PKT_PATH_PROBE = 13,
+    PKT_PATH_PROBE_ACK = 14,
 };
 
 enum {
@@ -130,10 +136,20 @@ enum {
     WIRE_FLAG_NOFEC_GBN = 0x04u,
     WIRE_FLAG_SACK_ONLY = 0x08u,
     WIRE_CODEC_MASK = 0x0fu,
+    WIRE_FLAG_SUBBATCH64 = 0x10u,
     WIRE_FLAG_RDMA_VRAM = 0x20u,
     WIRE_FLAG_GEN_EXT = 0x40u,
     WIRE_FLAG_NEED_ACK = 0x80u,
 };
+
+enum {
+    CTRL_FLAG_TAIL_SEEN = 0x01u,
+    CTRL_FLAG_DELAY_MASK = 0x80u,
+};
+
+#define VXFEC_SKEW_BUCKETS 16u
+#define VXFEC_SKEW_BUCKET_SPAN 256u
+#define VXFEC_SKEW_MIN_BUCKET_STEP ((VXFEC_UDP_SYS_TX_BATCH / VXFEC_SKEW_BUCKET_SPAN) + 1u)
 
 typedef enum {
     VXFEC_CODEC_OVR_AUTO = 0,
@@ -308,6 +324,7 @@ typedef struct {
 typedef struct {
     uint64_t deliver_ns;
     uint16_t len;
+    uint8_t port_idx;
     uint8_t data[sizeof(vxfec_ctrl_pkt_t) + VXFEC_SACK_MAX * sizeof(uint32_t) + VXFEC_MAX_PORTS * sizeof(uint16_t)];
 } vxfec_delay_ctrl_t;
 
@@ -532,9 +549,11 @@ typedef struct vxfec_tx_req_impl {
     uint32_t tx_proactive_cursor;
     uint32_t next_rep_esi;
     uint32_t win_rx_pkts;
+    uint32_t prog_rx_pkts;
     uint32_t win_init_cleared;
     uint32_t win_ecn_ce;
     uint32_t win_ecn_port_mask;
+    uint32_t win_delay_port_mask;
     uint64_t win_acked_bytes;
     uint64_t queued_bytes;
     uint64_t first_sys_tx_ns;
@@ -561,6 +580,7 @@ typedef struct vxfec_tx_req_impl {
     uint16_t tx_qp_pkts[VXFEC_MAX_PORTS];
     uint16_t win_qp_lost[VXFEC_MAX_PORTS];
     uint16_t win_qp_probed[VXFEC_MAX_PORTS];
+    bool bh_probe_sent;
 } vxfec_tx_slot_t;
 
 typedef struct {
@@ -585,6 +605,12 @@ typedef struct {
     vxfec_wire_hdr_ext_t ihdrs[VXFEC_UDP_TX_BATCH];
     uint32_t orig_idx[VXFEC_IBV_MAX_QPS][VXFEC_IBV_BATCH_MAX];
 } vxfec_tx_ibv_batch_t;
+
+typedef struct {
+    uint32_t msg_seq;
+    uint32_t k;
+    uint32_t lost;
+} vxfec_ewma_hist_t;
 
 struct vxfec_send_comm {
     uint32_t comm_magic;
@@ -620,6 +646,19 @@ struct vxfec_send_comm {
     bool data_connected;
     swrr_ring_t swrr_ring;
     uint32_t loss_evicted_mask;
+    uint32_t blackhole_mask;
+    uint32_t last_delay_port_mask;
+    uint32_t last_active_port_mask;
+    uint32_t bh_probe_cursor;
+    uint32_t bh_probe_gen_seq;
+    uint64_t last_rx_progress_ns;
+    uint64_t last_bh_probe_ns;
+    uint32_t next_bh_epoch;
+    uint32_t port_bh_epoch[VXFEC_MAX_PORTS];
+    uint32_t port_bh_since_seq[VXFEC_MAX_PORTS];
+    uint32_t port_dead_seq[VXFEC_MAX_PORTS];
+    uint32_t port_revive_seq[VXFEC_MAX_PORTS];
+    uint8_t port_dead_streak[VXFEC_MAX_PORTS];
     uint32_t tail_port_cursor;
     uint32_t abort_port_cursor;
     bool has_nonuniform_weights;
@@ -651,6 +690,12 @@ struct vxfec_send_comm {
     uint32_t tx_abort_cursor;
     vxfec_cts_entry_t cts_ring[VXFEC_CTS_RING];
     uint32_t cts_cursor;
+    uint32_t retired_done_seq[VXFEC_TX_WIRE_SLOTS];
+    uint32_t retired_delay_mask[VXFEC_TX_WIRE_SLOTS];
+    double ewma_hist_base;
+    uint32_t ewma_hist_head;
+    uint32_t ewma_hist_cnt;
+    vxfec_ewma_hist_t ewma_hist[VXFEC_TX_WIRE_SLOTS];
 
     bool rq_cache_valid;
     uint32_t rq_cache_K;
@@ -721,7 +766,18 @@ typedef struct {
     uint32_t max_init_esi_plus1;
     uint32_t rx_ecn_ce_cnt;
     uint32_t ecn_port_mask;
+    uint32_t delay_port_mask;
+    uint64_t skew_bucket_rx_ns[VXFEC_SKEW_BUCKETS];
+    uint64_t first_proactive_rx_ns;
+    uint8_t port_skew_hits[VXFEC_MAX_PORTS];
     uint16_t rx_qp_pkts[VXFEC_MAX_PORTS];
+    uint8_t inline_fec_bitmap[16];
+    uint8_t *fec_repaired_bitmap;
+    uint32_t fec_repaired_k;
+    bool subbatch64_seen;
+    bool wide_batch_seen;
+    bool sys_retx_requested;
+    bool rep_ir_requested;
 
     uint32_t ir_slack;
     uint64_t probe_rx_ns;
@@ -809,6 +865,8 @@ struct vxfec_recv_comm {
     swrr_ring_t swrr_ring;
     uint32_t cookie;
     uint64_t peer_srtt_ns;
+    uint64_t last_rx_poll_ns;
+    uint64_t prev_rx_poll_ns;
     vxfec_accept_node_t *accept_node;
     vxfec_tag_map_t tag_map;
     vxfec_abort_entry_t peer_aborts[VXFEC_ABORT_RING];
@@ -821,6 +879,7 @@ struct vxfec_recv_comm {
     uint8_t next_cts_token[NCCL_NET_MAX_REQUESTS];
 
 #if VXFEC_ENABLE_SIM
+    bool sim_rx_cookie_reg;
     vxfec_delay_data_t *delay_q;
     uint32_t delay_head;
     uint32_t delay_cnt;
@@ -838,7 +897,15 @@ struct vxfec_recv_comm {
     uint32_t done_ecn_ce[VXFEC_DONE_RING];
     uint32_t done_rx_pkts[VXFEC_DONE_RING];
     uint32_t done_ecn_mask[VXFEC_DONE_RING];
+    uint32_t done_delay_mask[VXFEC_DONE_RING];
+    uint64_t done_ref_ns[VXFEC_DONE_RING];
     bool done_err[VXFEC_DONE_RING];
+    uint8_t post_done_hits[VXFEC_MAX_PORTS];
+    uint32_t recent_done_seq[VXFEC_RECENT_DONE_CACHE];
+    uint32_t recent_done_tag[VXFEC_RECENT_DONE_CACHE];
+    uint32_t recent_done_rdma_key[VXFEC_RECENT_DONE_CACHE];
+    uint8_t *recent_done_missing[VXFEC_RECENT_DONE_CACHE];
+    uint32_t recent_done_missing_k[VXFEC_RECENT_DONE_CACHE];
     uint64_t completed_watermark_seq;
     uint64_t highest_done_seq;
     vxfec_done_range_t *pending_done;
@@ -954,8 +1021,13 @@ extern atomic_uint vxf_sim_fail_gpu_rx_writes;
 
 uint32_t vxf_fast_rand32(void);
 bool vxf_sim_should_drop_data_slow(void);
-bool vxf_sim_should_drop_port_data_slow(uint32_t port_idx);
-uint64_t vxf_sim_port_delay_ns_slow(uint32_t port_idx);
+bool vxf_sim_should_drop_port_data_ex_slow(uint32_t port_idx, uint32_t wire_bytes, bool record_depart);
+bool vxf_sim_should_drop_port_data_slow(uint32_t port_idx, uint32_t wire_bytes);
+void vxf_sim_register_local_rx_cookie(uint32_t cookie);
+void vxf_sim_unregister_local_rx_cookie(uint32_t cookie);
+bool vxf_sim_has_local_rx_cookie(uint32_t cookie);
+uint64_t vxf_sim_port_delay_ns_ex_slow(uint32_t port_idx, uint64_t now_ns, uint32_t wire_bytes, bool pop_mmu);
+uint64_t vxf_sim_port_delay_ns_slow(uint32_t port_idx, uint64_t now_ns, uint32_t wire_bytes);
 bool vxf_sim_should_drop_counter_slow(atomic_uint *counter);
 bool vxf_sim_should_mark_ecn_slow(uint32_t port_idx);
 void vxf_sim_bind_paired_fault(vxfec_tx_user_req_t *req);
@@ -966,22 +1038,42 @@ static inline bool vxf_sim_asym_enabled(void)
     return atomic_load_explicit(&vxf_sim_asym_active, memory_order_relaxed);
 }
 
-static inline uint64_t vxf_sim_port_delay_ns(uint32_t port_idx)
+static inline uint64_t vxf_sim_port_delay_ns_ex(uint32_t port_idx, uint64_t now_ns, uint32_t wire_bytes, bool pop_mmu)
 {
     if (!atomic_load_explicit(&vxf_sim_active, memory_order_relaxed))
         return 0u;
     if (atomic_load_explicit(&vxf_sim_asym_active, memory_order_relaxed))
-        return vxf_sim_port_delay_ns_slow(port_idx);
+        return vxf_sim_port_delay_ns_ex_slow(port_idx, now_ns, wire_bytes, pop_mmu);
     return atomic_load_explicit(&vxf_sim_link_delay_ns, memory_order_relaxed);
 }
 
-static inline bool vxf_sim_should_drop_port_data(uint32_t port_idx)
+static inline uint64_t vxf_sim_port_delay_ns_sz(uint32_t port_idx, uint64_t now_ns, uint32_t wire_bytes)
+{
+    return vxf_sim_port_delay_ns_ex(port_idx, now_ns, wire_bytes, true);
+}
+
+static inline uint64_t vxf_sim_port_delay_ns(uint32_t port_idx)
+{
+    return vxf_sim_port_delay_ns_sz(port_idx, 0u, 0u);
+}
+
+static inline bool vxf_sim_should_drop_port_data_ex(uint32_t port_idx, uint32_t wire_bytes, bool record_depart)
 {
     if (!atomic_load_explicit(&vxf_sim_active, memory_order_relaxed))
         return false;
     if (atomic_load_explicit(&vxf_sim_asym_active, memory_order_relaxed))
-        return vxf_sim_should_drop_port_data_slow(port_idx);
+        return vxf_sim_should_drop_port_data_ex_slow(port_idx, wire_bytes, record_depart);
     return vxf_sim_should_drop_data_slow();
+}
+
+static inline bool vxf_sim_should_drop_port_data_sz(uint32_t port_idx, uint32_t wire_bytes)
+{
+    return vxf_sim_should_drop_port_data_ex(port_idx, wire_bytes, true);
+}
+
+static inline bool vxf_sim_should_drop_port_data(uint32_t port_idx)
+{
+    return vxf_sim_should_drop_port_data_sz(port_idx, 0u);
 }
 
 static inline bool vxf_sim_should_drop_data(void)
@@ -1113,10 +1205,51 @@ static inline bool vxf_sim_asym_enabled(void)
 {
     return false;
 }
+static inline uint64_t vxf_sim_port_delay_ns_ex(uint32_t port_idx, uint64_t now_ns, uint32_t wire_bytes, bool pop_mmu)
+{
+    (void)port_idx;
+    (void)now_ns;
+    (void)wire_bytes;
+    (void)pop_mmu;
+    return 0u;
+}
+static inline uint64_t vxf_sim_port_delay_ns_sz(uint32_t port_idx, uint64_t now_ns, uint32_t wire_bytes)
+{
+    (void)port_idx;
+    (void)now_ns;
+    (void)wire_bytes;
+    return 0u;
+}
 static inline uint64_t vxf_sim_port_delay_ns(uint32_t port_idx)
 {
     (void)port_idx;
     return 0u;
+}
+static inline void vxf_sim_register_local_rx_cookie(uint32_t cookie)
+{
+    (void)cookie;
+}
+static inline void vxf_sim_unregister_local_rx_cookie(uint32_t cookie)
+{
+    (void)cookie;
+}
+static inline bool vxf_sim_has_local_rx_cookie(uint32_t cookie)
+{
+    (void)cookie;
+    return false;
+}
+static inline bool vxf_sim_should_drop_port_data_ex(uint32_t port_idx, uint32_t wire_bytes, bool record_depart)
+{
+    (void)port_idx;
+    (void)wire_bytes;
+    (void)record_depart;
+    return false;
+}
+static inline bool vxf_sim_should_drop_port_data_sz(uint32_t port_idx, uint32_t wire_bytes)
+{
+    (void)port_idx;
+    (void)wire_bytes;
+    return false;
 }
 static inline bool vxf_sim_should_drop_port_data(uint32_t port_idx)
 {

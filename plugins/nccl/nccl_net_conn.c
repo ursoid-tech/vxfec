@@ -269,8 +269,9 @@ static void *rail_worker_main(void *arg)
 
         bool did_work = false;
         for (vxfec_send_comm_t *sc = rw->tx_head; sc != NULL; sc = sc->tx_bg_next) {
+            bool has_ibv_ctrl = (active_mode && sc->ibv_ep != NULL && !atomic_load_explicit(&sc->ibv_failed, memory_order_acquire));
             if ((active_mode && atomic_load_explicit(&sc->active_reqs, memory_order_acquire) > 0u) ||
-                atomic_load_explicit(&sc->unacked_aborts, memory_order_acquire) > 0u) {
+                atomic_load_explicit(&sc->unacked_aborts, memory_order_acquire) > 0u || has_ibv_ctrl) {
                 pthread_mutex_lock(&sc->mtx);
                 if (vxf_progress_send_comm(sc))
                     did_work = true;
@@ -693,6 +694,10 @@ static vxfec_recv_comm_t *alloc_recv_comm_for_hello(const vxfec_listen_comm_t *l
         return NULL;
     }
 
+#if VXFEC_ENABLE_SIM
+    vxf_sim_register_local_rx_cookie(rc->cookie);
+    rc->sim_rx_cookie_reg = true;
+#endif
     return rc;
 }
 
@@ -819,7 +824,7 @@ static vxfec_accept_node_t *lc_drain_ctrl_locked(vxfec_listen_comm_t *lc)
         if ((size_t)n == sizeof(hello) && hello.has_ibv != 0u) {
             if (hello.features == 0u && (hello.has_ibv & VXFEC_HELLO_IBV) != 0u) {
                 legacy_byte5_hello = true;
-                hello.features = hello.has_ibv & VXFEC_LOCAL_FEATURES;
+                hello.features = hello.has_ibv & VXFEC_LEGACY_LOCAL_FEATURES;
             }
             hello.has_ibv = 1u;
         } else if ((size_t)n == VXFEC_HELLO_BASE_BYTES) {
@@ -829,7 +834,7 @@ static vxfec_accept_node_t *lc_drain_ctrl_locked(vxfec_listen_comm_t *lc)
                 if (hello.features != 0u)
                     continue;
                 legacy_byte5_hello = true;
-                hello.features = hello.has_ibv & VXFEC_LOCAL_FEATURES;
+                hello.features = hello.has_ibv & VXFEC_LEGACY_LOCAL_FEATURES;
                 hello.has_ibv = 0u;
             }
         } else {
@@ -901,11 +906,11 @@ static vxfec_accept_node_t *lc_drain_ctrl_locked(vxfec_listen_comm_t *lc)
             }
             node->ack.has_ibv = (!legacy_byte5_hello && hello.features == 0u)
                                     ? 1u
-                                    : (uint8_t)(VXFEC_HELLO_IBV | (rc->features & VXFEC_LOCAL_FEATURES));
+                                    : (uint8_t)(VXFEC_HELLO_IBV | (rc->features & VXFEC_LEGACY_LOCAL_FEATURES));
             node->ack.ibv_info = ibv_ack_info;
             node->ack_len = sizeof(node->ack);
         } else {
-            node->ack.has_ibv = legacy_byte5_hello ? rc->features : 0u;
+            node->ack.has_ibv = legacy_byte5_hello ? (rc->features & VXFEC_LEGACY_LOCAL_FEATURES) : 0u;
             node->ack_len = VXFEC_HELLO_ACK_BASE_BYTES;
         }
 
@@ -1120,10 +1125,10 @@ static bool sc_poll_hello_ack(vxfec_send_comm_t *sc)
             if (ack.features != 0u)
                 ack_features = ack.features;
             else if ((ack.has_ibv & VXFEC_HELLO_IBV) != 0u)
-                ack_features = ack.has_ibv & VXFEC_LOCAL_FEATURES;
+                ack_features = ack.has_ibv & VXFEC_LEGACY_LOCAL_FEATURES;
         } else if ((size_t)n == VXFEC_HELLO_ACK_BASE_BYTES && (ack.has_ibv & VXFEC_HELLO_IBV) == 0u) {
             ack_has_ibv = false;
-            ack_features = ack.features ? ack.features : (ack.has_ibv & VXFEC_LOCAL_FEATURES);
+            ack_features = ack.features ? ack.features : (ack.has_ibv & VXFEC_LEGACY_LOCAL_FEATURES);
         } else {
             continue;
         }
@@ -1267,7 +1272,7 @@ static vxfec_send_comm_t *alloc_send_comm_for_handle(int dev, const vxfec_net_ha
             if (sc->ibv_ep) {
                 sc->ibv_ref = iref;
                 iref = NULL;
-                sc->hello.has_ibv = (uint8_t)(VXFEC_HELLO_IBV | sc->hello.features);
+                sc->hello.has_ibv = (uint8_t)(VXFEC_HELLO_IBV | (sc->hello.features & VXFEC_LEGACY_LOCAL_FEATURES));
                 sc->hello.features |= VXFEC_HELLO_CONFIRM | VXFEC_HELLO_RDMA_REPAIR;
                 vxf_init_send_comm_pacer(sc, mono_ns());
                 if (vxfec_ibv_ep_tx_is_hdr_only(sc->ibv_ep)) {
@@ -1584,9 +1589,18 @@ static ncclResult_t close_recv_comm(vxfec_recv_comm_t *rc)
         free(rc->rx_udp);
     }
 #if VXFEC_ENABLE_SIM
+    if (rc->sim_rx_cookie_reg) {
+        vxf_sim_unregister_local_rx_cookie(rc->cookie);
+        rc->sim_rx_cookie_reg = false;
+    }
     free(rc->delay_q);
     free(rc->header_delay_q);
 #endif
+    for (uint32_t i = 0u; i < VXFEC_RECENT_DONE_CACHE; i++) {
+        free(rc->recent_done_missing[i]);
+        rc->recent_done_missing[i] = NULL;
+        rc->recent_done_missing_k[i] = 0u;
+    }
     vxf_tag_map_free(&rc->tag_map);
     vxf_rx_done_range_discard(&rc->pending_done, UINT64_MAX);
     vxf_rx_done_range_discard(&rc->done_errors, UINT64_MAX);
