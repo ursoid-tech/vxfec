@@ -232,18 +232,6 @@ static atomic_uint g_sim_asym_primary_loss_ppm = 0u;
 static atomic_uint g_sim_asym_blackout_period = 0u;
 static atomic_uint g_sim_asym_blackout_len = 0u;
 static atomic_uint g_sim_asym_pkt_seq = 0u;
-static atomic_uint g_sim_mmu_port_mask = 0u;
-static _Atomic uint64_t g_sim_mmu_base_delay_ns = 0u;
-static _Atomic uint64_t g_sim_mmu_drain_Bps = 0u;
-static atomic_uint g_sim_mmu_cap_bytes = 0u;
-static atomic_uint g_sim_mmu_pkt_bytes = 1328u;
-static _Atomic uint64_t g_sim_saved_link_delay_ns = 0u;
-#define VXFEC_SIM_MMU_PORT_RING 1024u
-static pthread_mutex_t g_sim_mmu_mtx = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t g_sim_mmu_tail_ns = 0u;
-static uint64_t g_sim_mmu_depart_ring[VXFEC_MAX_PORTS][VXFEC_SIM_MMU_PORT_RING];
-static uint32_t g_sim_mmu_depart_head[VXFEC_MAX_PORTS];
-static uint32_t g_sim_mmu_depart_cnt[VXFEC_MAX_PORTS];
 static atomic_uint g_rng_state = 0x9E3779B9u;
 static pthread_mutex_t g_sim_mtx = PTHREAD_MUTEX_INITIALIZER;
 static atomic_uint g_paired_epoch;
@@ -313,9 +301,7 @@ static void refresh_sim_active(void)
 {
     /* serialize the snapshot and its publication with other refreshes */
     pthread_mutex_lock(&g_sim_mtx);
-    bool mmu = atomic_load_explicit(&g_sim_mmu_drain_Bps, memory_order_relaxed) != 0u &&
-               atomic_load_explicit(&g_sim_mmu_port_mask, memory_order_relaxed) != 0u;
-    bool asym = mmu || atomic_load_explicit(&g_sim_asym_primary_delay_ns, memory_order_relaxed) != 0u ||
+    bool asym = atomic_load_explicit(&g_sim_asym_primary_delay_ns, memory_order_relaxed) != 0u ||
                 atomic_load_explicit(&g_sim_asym_backup_delay_ns, memory_order_relaxed) != 0u ||
                 atomic_load_explicit(&g_sim_asym_primary_loss_ppm, memory_order_relaxed) != 0u ||
                 atomic_load_explicit(&g_sim_asym_blackout_len, memory_order_relaxed) != 0u;
@@ -413,108 +399,15 @@ bool vxf_sim_should_mark_ecn_slow(uint32_t port_idx)
     return (vxf_fast_rand32() % 1000000u) < ppm;
 }
 
-uint64_t vxf_sim_port_delay_ns_ex_slow(uint32_t port_idx, uint64_t now_ns, uint32_t wire_bytes, bool pop_mmu)
+uint64_t vxf_sim_port_delay_ns_slow(uint32_t port_idx)
 {
-    uint64_t drain_Bps = atomic_load_explicit(&g_sim_mmu_drain_Bps, memory_order_relaxed);
-    uint32_t qmask = atomic_load_explicit(&g_sim_mmu_port_mask, memory_order_relaxed);
-    if (drain_Bps > 0u && qmask != 0u) {
-        uint64_t base_ns = atomic_load_explicit(&g_sim_mmu_base_delay_ns, memory_order_relaxed);
-        bool in_q = (port_idx < 32u) && (((qmask >> port_idx) & 1u) != 0u);
-        if (!in_q || !pop_mmu)
-            return base_ns;
-        uint32_t fallback_b = atomic_load_explicit(&g_sim_mmu_pkt_bytes, memory_order_relaxed);
-        double pb = (double)(wire_bytes > 0u ? wire_bytes : (fallback_b > 0u ? fallback_b : 1328u));
-        uint64_t t_now = (now_ns > 0u) ? now_ns : mono_ns();
-        uint64_t ser_ns = (uint64_t)(pb * 1e9 / (double)drain_Bps);
-        if (ser_ns == 0u)
-            ser_ns = 1u;
-        uint64_t depart_ns = 0u;
-        uint32_t rport = (port_idx < VXFEC_MAX_PORTS) ? port_idx : 0u;
-        pthread_mutex_lock(&g_sim_mmu_mtx);
-        if (g_sim_mmu_depart_cnt[rport] > 0u) {
-            depart_ns = g_sim_mmu_depart_ring[rport][g_sim_mmu_depart_head[rport]];
-            g_sim_mmu_depart_head[rport] = (g_sim_mmu_depart_head[rport] + 1u) & (VXFEC_SIM_MMU_PORT_RING - 1u);
-            g_sim_mmu_depart_cnt[rport]--;
-        } else {
-            uint64_t start_ns = (t_now > g_sim_mmu_tail_ns) ? t_now : g_sim_mmu_tail_ns;
-            depart_ns = start_ns + ser_ns;
-            g_sim_mmu_tail_ns = depart_ns;
-        }
-        pthread_mutex_unlock(&g_sim_mmu_mtx);
-        uint64_t deliver_ns = depart_ns + base_ns;
-        return (deliver_ns > t_now) ? (deliver_ns - t_now) : 0u;
-    }
     uint32_t pmask = atomic_load_explicit(&g_sim_asym_primary_mask, memory_order_relaxed);
     bool is_primary = (port_idx < 32u) && (((pmask >> port_idx) & 1u) != 0u);
     return is_primary ? atomic_load_explicit(&g_sim_asym_primary_delay_ns, memory_order_relaxed)
                       : atomic_load_explicit(&g_sim_asym_backup_delay_ns, memory_order_relaxed);
 }
 
-uint64_t vxf_sim_port_delay_ns_slow(uint32_t port_idx, uint64_t now_ns, uint32_t wire_bytes)
-{
-    return vxf_sim_port_delay_ns_ex_slow(port_idx, now_ns, wire_bytes, true);
-}
-
-#define VXFEC_SIM_LOCAL_RX_COOKIES 256u
-static struct {
-    uint32_t cookie;
-    uint32_t refcnt;
-} g_sim_local_rx_cookies[VXFEC_SIM_LOCAL_RX_COOKIES];
-
-void vxf_sim_register_local_rx_cookie(uint32_t cookie)
-{
-    if (cookie == 0u)
-        return;
-    pthread_mutex_lock(&g_sim_mmu_mtx);
-    uint32_t free_idx = VXFEC_SIM_LOCAL_RX_COOKIES;
-    for (uint32_t i = 0u; i < VXFEC_SIM_LOCAL_RX_COOKIES; i++) {
-        if (g_sim_local_rx_cookies[i].refcnt > 0u && g_sim_local_rx_cookies[i].cookie == cookie) {
-            g_sim_local_rx_cookies[i].refcnt++;
-            pthread_mutex_unlock(&g_sim_mmu_mtx);
-            return;
-        }
-        if (free_idx == VXFEC_SIM_LOCAL_RX_COOKIES && g_sim_local_rx_cookies[i].refcnt == 0u)
-            free_idx = i;
-    }
-    if (free_idx < VXFEC_SIM_LOCAL_RX_COOKIES) {
-        g_sim_local_rx_cookies[free_idx].cookie = cookie;
-        g_sim_local_rx_cookies[free_idx].refcnt = 1u;
-    }
-    pthread_mutex_unlock(&g_sim_mmu_mtx);
-}
-
-void vxf_sim_unregister_local_rx_cookie(uint32_t cookie)
-{
-    if (cookie == 0u)
-        return;
-    pthread_mutex_lock(&g_sim_mmu_mtx);
-    for (uint32_t i = 0u; i < VXFEC_SIM_LOCAL_RX_COOKIES; i++) {
-        if (g_sim_local_rx_cookies[i].refcnt > 0u && g_sim_local_rx_cookies[i].cookie == cookie) {
-            if (--g_sim_local_rx_cookies[i].refcnt == 0u)
-                g_sim_local_rx_cookies[i].cookie = 0u;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&g_sim_mmu_mtx);
-}
-
-bool vxf_sim_has_local_rx_cookie(uint32_t cookie)
-{
-    if (cookie == 0u)
-        return false;
-    bool found = false;
-    pthread_mutex_lock(&g_sim_mmu_mtx);
-    for (uint32_t i = 0u; i < VXFEC_SIM_LOCAL_RX_COOKIES; i++) {
-        if (g_sim_local_rx_cookies[i].refcnt > 0u && g_sim_local_rx_cookies[i].cookie == cookie) {
-            found = true;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&g_sim_mmu_mtx);
-    return found;
-}
-
-bool vxf_sim_should_drop_port_data_ex_slow(uint32_t port_idx, uint32_t wire_bytes, bool record_depart)
+bool vxf_sim_should_drop_port_data_slow(uint32_t port_idx)
 {
     uint32_t pmask = atomic_load_explicit(&g_sim_asym_primary_mask, memory_order_relaxed);
     bool is_primary = (port_idx < 32u) && (((pmask >> port_idx) & 1u) != 0u);
@@ -534,48 +427,7 @@ bool vxf_sim_should_drop_port_data_ex_slow(uint32_t port_idx, uint32_t wire_byte
             return true;
         }
     }
-    if (vxf_sim_should_drop_data_slow())
-        return true;
-
-    uint64_t drain_Bps = atomic_load_explicit(&g_sim_mmu_drain_Bps, memory_order_relaxed);
-    uint32_t qmask = atomic_load_explicit(&g_sim_mmu_port_mask, memory_order_relaxed);
-    if (drain_Bps > 0u && qmask != 0u && port_idx < 32u && (((qmask >> port_idx) & 1u) != 0u)) {
-        uint32_t cap_b = atomic_load_explicit(&g_sim_mmu_cap_bytes, memory_order_relaxed);
-        uint32_t fallback_b = atomic_load_explicit(&g_sim_mmu_pkt_bytes, memory_order_relaxed);
-        double pb = (double)(wire_bytes > 0u ? wire_bytes : (fallback_b > 0u ? fallback_b : 1328u));
-        uint64_t ser_ns = (uint64_t)(pb * 1e9 / (double)drain_Bps);
-        if (ser_ns == 0u)
-            ser_ns = 1u;
-        uint64_t t_tx = mono_ns();
-        uint32_t rport = (port_idx < VXFEC_MAX_PORTS) ? port_idx : 0u;
-        bool drop = false;
-        pthread_mutex_lock(&g_sim_mmu_mtx);
-        uint64_t q_ns = (g_sim_mmu_tail_ns > t_tx) ? (g_sim_mmu_tail_ns - t_tx) : 0u;
-        double q_bytes = (double)q_ns * 1e-9 * (double)drain_Bps;
-        if ((cap_b > 0u && q_bytes + pb > (double)cap_b) ||
-            (record_depart && g_sim_mmu_depart_cnt[rport] >= VXFEC_SIM_MMU_PORT_RING)) {
-            drop = true;
-        } else {
-            uint64_t start_ns = (t_tx > g_sim_mmu_tail_ns) ? t_tx : g_sim_mmu_tail_ns;
-            uint64_t depart_ns = start_ns + ser_ns;
-            g_sim_mmu_tail_ns = depart_ns;
-            if (record_depart) {
-                uint32_t slot = (g_sim_mmu_depart_head[rport] + g_sim_mmu_depart_cnt[rport]++) & (VXFEC_SIM_MMU_PORT_RING - 1u);
-                g_sim_mmu_depart_ring[rport][slot] = depart_ns;
-            }
-        }
-        pthread_mutex_unlock(&g_sim_mmu_mtx);
-        if (drop) {
-            atomic_fetch_add_explicit(&vxf_st_sim_dropped_pkts, 1, memory_order_relaxed);
-            return true;
-        }
-    }
-    return false;
-}
-
-bool vxf_sim_should_drop_port_data_slow(uint32_t port_idx, uint32_t wire_bytes)
-{
-    return vxf_sim_should_drop_port_data_ex_slow(port_idx, wire_bytes, true);
+    return vxf_sim_should_drop_data_slow();
 }
 
 __attribute__((visibility("default"))) void vxfec_nccl_reset_stats(void)
@@ -654,7 +506,6 @@ __attribute__((visibility("default"))) void vxfec_nccl_set_congestion_sim(uint32
 
 __attribute__((visibility("default"))) void vxfec_nccl_set_link_delay_ns(uint64_t one_way_delay_ns)
 {
-    atomic_store_explicit(&g_sim_saved_link_delay_ns, one_way_delay_ns, memory_order_relaxed);
     atomic_store_explicit(&vxf_sim_link_delay_ns, one_way_delay_ns, memory_order_release);
     atomic_fetch_add(&vxf_sim_cfg_epoch, 1u);
     refresh_sim_active();
@@ -672,33 +523,7 @@ vxfec_nccl_set_asymmetric_link_sim(uint32_t primary_port_mask, uint64_t primary_
     atomic_store_explicit(&g_sim_asym_blackout_len, blackout_len_pkts, memory_order_relaxed);
     atomic_store_explicit(&g_sim_asym_pkt_seq, 0u, memory_order_relaxed);
     /* set control-plane delay to the fast primary link one-way delay when asymmetric mode is active */
-    atomic_store_explicit(&g_sim_saved_link_delay_ns, primary_delay_ns, memory_order_relaxed);
     atomic_store_explicit(&vxf_sim_link_delay_ns, primary_delay_ns, memory_order_release);
-    atomic_fetch_add(&vxf_sim_cfg_epoch, 1u);
-    refresh_sim_active();
-}
-
-__attribute__((visibility("default"))) void vxfec_nccl_set_mmu_queue_sim(uint32_t q_port_mask, uint64_t base_delay_ns,
-                                                                         uint64_t drain_mbps, uint32_t mmu_cap_bytes,
-                                                                         uint32_t pkt_bytes)
-{
-    pthread_mutex_lock(&g_sim_mmu_mtx);
-    g_sim_mmu_tail_ns = 0u;
-    memset(g_sim_mmu_depart_head, 0, sizeof(g_sim_mmu_depart_head));
-    memset(g_sim_mmu_depart_cnt, 0, sizeof(g_sim_mmu_depart_cnt));
-    pthread_mutex_unlock(&g_sim_mmu_mtx);
-
-    atomic_store_explicit(&g_sim_mmu_port_mask, q_port_mask, memory_order_relaxed);
-    atomic_store_explicit(&g_sim_mmu_base_delay_ns, base_delay_ns, memory_order_relaxed);
-    atomic_store_explicit(&g_sim_mmu_drain_Bps, drain_mbps * 125000ULL, memory_order_relaxed);
-    atomic_store_explicit(&g_sim_mmu_cap_bytes, mmu_cap_bytes, memory_order_relaxed);
-    atomic_store_explicit(&g_sim_mmu_pkt_bytes, pkt_bytes ? pkt_bytes : 1328u, memory_order_relaxed);
-    if (drain_mbps > 0u && q_port_mask != 0u) {
-        atomic_store_explicit(&vxf_sim_link_delay_ns, base_delay_ns, memory_order_release);
-    } else {
-        uint64_t restored = atomic_load_explicit(&g_sim_saved_link_delay_ns, memory_order_relaxed);
-        atomic_store_explicit(&vxf_sim_link_delay_ns, restored, memory_order_release);
-    }
     atomic_fetch_add(&vxf_sim_cfg_epoch, 1u);
     refresh_sim_active();
 }
@@ -782,17 +607,6 @@ vxfec_nccl_set_asymmetric_link_sim(uint32_t primary_port_mask, uint64_t primary_
     (void)primary_loss_ppm;
     (void)blackout_period_pkts;
     (void)blackout_len_pkts;
-}
-
-__attribute__((visibility("default"))) void vxfec_nccl_set_mmu_queue_sim(uint32_t q_port_mask, uint64_t base_delay_ns,
-                                                                         uint64_t drain_mbps, uint32_t mmu_cap_bytes,
-                                                                         uint32_t pkt_bytes)
-{
-    (void)q_port_mask;
-    (void)base_delay_ns;
-    (void)drain_mbps;
-    (void)mmu_cap_bytes;
-    (void)pkt_bytes;
 }
 
 #endif

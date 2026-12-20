@@ -290,90 +290,92 @@ class GpuCountTest(unittest.TestCase):
 
 
 class HostTbfFallbackTest(unittest.TestCase):
-    def test_install_tbf_qdisc_uses_clos_switch_netlink_when_tc_missing(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / 'build').mkdir()
-            sw = root / 'build' / 'clos_switch'
-            sw.write_text('#!/bin/bash\n'
-                          'printf "sw:%s\\n" "$*"\n'
-                          '[[ "$1" == "tbf" && "$2" == "eth0" && "$3" == "1200" ]] || exit 2\n')
-            sw.chmod(0o755)
-            script = '''set -eu
-ROOT_DIR="$1"
-ip() { shift 3; "$@"; }
-''' + launcher_functions('install_tbf_qdisc') + '''
+    def run_shell(self, script, path='/usr/bin:/bin', **env):
+        return subprocess.run(['/bin/bash', '--noprofile', '--norc', '-c', 'set -euo pipefail\n' + script],
+                              env={'PATH': path, **env}, capture_output=True, text=True, timeout=3)
+
+    def test_tc_install_and_missing_tc(self):
+        functions = launcher_functions('install_tbf_qdisc')
+        result = self.run_shell(functions + '''
+tc() { :; }
+ip() { printf '%s\\n' "$*"; }
 install_tbf_qdisc vxf_h0 eth0 1200
-'''
-            res = subprocess.run(['/bin/bash', '-c', script, 'tbf-test', directory],
-                                 env={'PATH': '/nonexistent'},
-                                 capture_output=True, text=True, timeout=3)
-            self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertIn('sw:tbf eth0 1200 32768 4194304\n', res.stdout)
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('netns exec vxf_h0 tc qdisc replace dev eth0 root tbf rate 1200mbit burst 32kb limit 4mb', result.stdout)
+        result = self.run_shell(functions + '''
+ip() { echo unexpected; }
+install_tbf_qdisc vxf_h0 eth0 1200
+''', path='/nonexistent')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, '')
 
-    def test_read_tbf_drops_sums_tc_and_netlink_fallback(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / 'build').mkdir()
-            sw = root / 'build' / 'clos_switch'
-            sw.write_text('#!/bin/bash\n'
-                          '[[ "$1" == "tbf-drops" ]] || exit 2\n'
-                          'if [[ "$2" == "eth0" ]]; then echo 5; else echo 9; fi\n')
-            sw.chmod(0o755)
-            # Case 1: tc absent -> uses clos_switch tbf-drops across all shaped links
-            script_nl = '''set -eu
-ROOT_DIR="$1"
-TBF_LINKS=(vxf_h0:eth0 vxf_leaf0:l_h0)
-ip() { shift 3; "$@"; }
-''' + launcher_functions('read_tbf_drops') + '''
-read_tbf_drops
-'''
-            res_nl = subprocess.run(['/bin/bash', '-c', script_nl, 'tbf-drops-nl', directory],
-                                    env={'PATH': '/nonexistent'},
-                                    capture_output=True, text=True, timeout=3)
-            self.assertEqual(res_nl.returncode, 0, res_nl.stderr)
-            self.assertEqual(res_nl.stdout.strip(), '14')
-
-            # Case 2: tc present -> parses "dropped <N>," across all shaped links
-            script_tc = '''set -eu
-ROOT_DIR="$1"
-TBF_LINKS=(vxf_h0:eth0 vxf_leaf0:l_h0)
-tc() {
-    if [[ "$5" == "eth0" ]]; then
-        printf 'qdisc tbf 8001: root\\n Sent 100 bytes 2 pkt (dropped 7, overlimits 3 requeues 0)\\n'
-    else
-        printf 'qdisc tbf 8002: root\\n Sent 200 bytes 4 pkt (dropped 11, overlimits 1 requeues 0)\\n'
+    def test_wire_host_tc_and_fallback_for_udp_and_rxe(self):
+        script = '''
+HOST_NIC_MBPS=1200
+RXE_SHARED_NETNS=0
+ROOT_DIR=/mock
+WORK_TMP=/mock
+NIC_COUNT=0
+BG_PIDS=() NIC_PIDS=() TBF_LINKS=() created_namespaces=() created_rxe_devs=()
+disable_link_offloads() { :; }
+if [[ "$FAILURE" != missing ]]; then tc() { :; }; fi
+ip() {
+    printf 'ip:%s\\n' "$*"
+    if [[ "$1 $2" == 'netns exec' && "$4" == tc ]]; then
+        [[ "$FAILURE" != second || "$3" != vxf_leaf0 ]]
     fi
 }
-ip() { shift 3; "$@"; }
-''' + launcher_functions('read_tbf_drops') + '''
-read_tbf_drops
+''' + launcher_functions('install_tbf_qdisc', 'wire_host', 'rxe_dev_for_host') + '''
+wire_host 0 vxf_leaf0 0
+wait
+printf 'links=%s nic=%s devs=%s kind=%s\\n' "${#TBF_LINKS[@]}" "$NIC_COUNT" "${#created_rxe_devs[@]}" "$HOST_SHAPER_KIND"
 '''
-            res_tc = subprocess.run(['/bin/bash', '-c', script_tc, 'tbf-drops-tc', directory],
-                                    env={'PATH': '/usr/bin:/bin'},
-                                    capture_output=True, text=True, timeout=3)
-            self.assertEqual(res_tc.returncode, 0, res_tc.stderr)
-            self.assertEqual(res_tc.stdout.strip(), '18')
+        for use_rxe in (0, 1):
+            for failure in ('none', 'missing', 'second'):
+                with self.subTest(use_rxe=use_rxe, failure=failure):
+                    result = self.run_shell(script, path='/nonexistent', USE_RXE=str(use_rxe), FAILURE=failure)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn('devs=' + str(use_rxe), result.stdout)
+                    if failure == 'none':
+                        self.assertIn('links=2 nic=0', result.stdout)
+                        self.assertIn('kind=kernel sch_tbf', result.stdout)
+                    else:
+                        self.assertIn('links=0 nic=1', result.stdout)
+                        self.assertIn('ip:-n vxf_h0 link del eth0', result.stdout)
+                        self.assertIn('/mock/build/clos_switch switch n0_h n0_l', result.stdout)
+                        self.assertIn('kind=L2 wire shaper', result.stdout)
+                    if use_rxe:
+                        self.assertIn('rdma link add rxe0 type rxe netdev eth0', result.stdout)
 
-    def test_read_tbf_drops_surfaces_counter_read_failures(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / 'build').mkdir()
-            sw = root / 'build' / 'clos_switch'
-            sw.write_text('#!/bin/bash\nexit 1\n')
-            sw.chmod(0o755)
-            script = '''set -eu
-ROOT_DIR="$1"
-TBF_LINKS=(vxf_h0:eth0)
-ip() { shift 3; "$@"; }
-''' + launcher_functions('read_tbf_drops') + '''
-read_tbf_drops
-'''
-            res = subprocess.run(['/bin/bash', '-c', script, 'tbf-drops-fail', directory],
-                                 env={'PATH': '/nonexistent'},
-                                 capture_output=True, text=True, timeout=3)
-            self.assertNotEqual(res.returncode, 0)
-            self.assertIn('failed to read kernel sch_tbf drop counter', res.stderr)
+    def test_read_tbf_drops_aggregation_and_errors(self):
+        script = '''
+TBF_LINKS=(vxf_h0:eth0 vxf_leaf0:l_h0)
+ip() {
+    if [[ "$3" == vxf_h0 ]]; then
+        printf 'qdisc %s 8001: root\\n Sent 100 bytes 2 pkt (dropped %s, overlimits 3 requeues 0)\\n' "$KIND" "$DROPS"
+        return "$STATUS"
+    fi
+    printf 'qdisc tbf 8002: root\\n Sent 200 bytes 4 pkt (dropped 11, overlimits 1 requeues 0)\\n'
+}
+''' + launcher_functions('read_tbf_drops') + '\nread_tbf_drops\n'
+        for kind, drops, status, expected in (
+                ('tbf', '7', 0, '18'), ('tbf', '010', 0, '21'),
+                ('tbf', '7oops', 0, 'invalid'), ('tbf', '', 0, 'invalid'),
+                ('tbf', '7', 1, 'failed to read'), ('noqueue', '0', 0, 'invalid')):
+            with self.subTest(kind=kind, drops=drops, status=status):
+                result = self.run_shell(script, KIND=kind, DROPS=drops, STATUS=str(status))
+                if expected.isdigit():
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), expected)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(expected + ' kernel sch_tbf drop counter', result.stderr)
+
+    def test_no_kernel_links_need_no_tc(self):
+        result = self.run_shell('TBF_LINKS=()\n' + launcher_functions('read_tbf_drops') + '\nread_tbf_drops', path='/nonexistent')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), '0')
 
 
 if __name__ == '__main__': unittest.main()

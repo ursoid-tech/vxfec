@@ -694,10 +694,6 @@ static vxfec_recv_comm_t *alloc_recv_comm_for_hello(const vxfec_listen_comm_t *l
         return NULL;
     }
 
-#if VXFEC_ENABLE_SIM
-    vxf_sim_register_local_rx_cookie(rc->cookie);
-    rc->sim_rx_cookie_reg = true;
-#endif
     return rc;
 }
 
@@ -1589,18 +1585,11 @@ static ncclResult_t close_recv_comm(vxfec_recv_comm_t *rc)
         free(rc->rx_udp);
     }
 #if VXFEC_ENABLE_SIM
-    if (rc->sim_rx_cookie_reg) {
-        vxf_sim_unregister_local_rx_cookie(rc->cookie);
-        rc->sim_rx_cookie_reg = false;
-    }
     free(rc->delay_q);
     free(rc->header_delay_q);
 #endif
-    for (uint32_t i = 0u; i < VXFEC_RECENT_DONE_CACHE; i++) {
-        free(rc->recent_done_missing[i]);
-        rc->recent_done_missing[i] = NULL;
-        rc->recent_done_missing_k[i] = 0u;
-    }
+    for (uint32_t i = 0u; i < VXFEC_RECENT_DONE_CACHE; i++)
+        free(rc->recent_done[i].missing_heap);
     vxf_tag_map_free(&rc->tag_map);
     vxf_rx_done_range_discard(&rc->pending_done, UINT64_MAX);
     vxf_rx_done_range_discard(&rc->done_errors, UINT64_MAX);

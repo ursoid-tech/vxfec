@@ -13,13 +13,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
-#include <linux/gen_stats.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
 #include <linux/ip.h>
-#include <linux/netlink.h>
-#include <linux/pkt_sched.h>
-#include <linux/rtnetlink.h>
 #include <linux/virtio_net.h>
 #include <net/if.h>
 #include <poll.h>
@@ -707,212 +703,10 @@ static int cmd_elephant_tx(int argc, char **argv)
     return 0;
 }
 
-static struct nlattr *nl_put_attr(uint8_t *buf, size_t cap, size_t *len, uint16_t type, const void *data, size_t alen)
-{
-    size_t rta_len = NLA_HDRLEN + alen;
-    size_t padded = NLA_ALIGN(rta_len);
-    if (*len + padded > cap)
-        return NULL;
-    struct nlattr *nla = (struct nlattr *)(buf + *len);
-    nla->nla_len = (uint16_t)rta_len;
-    nla->nla_type = type;
-    if (alen > 0u && data)
-        memcpy(buf + *len + NLA_HDRLEN, data, alen);
-    if (padded > rta_len)
-        memset(buf + *len + rta_len, 0, padded - rta_len);
-    *len += padded;
-    return nla;
-}
-
-/* install kernel sch_tbf root qdisc directly over RTNETLINK when iproute-tc (/usr/sbin/tc) is absent */
-static int cmd_tbf(int argc, char **argv)
-{
-    if (argc < 6)
-        return 1;
-    const char *ifname = argv[2];
-    double rate_mbps = atof(argv[3]);
-    uint32_t burst_bytes = (uint32_t)strtoul(argv[4], NULL, 10);
-    uint32_t limit_bytes = (uint32_t)strtoul(argv[5], NULL, 10);
-    uint64_t rate_Bps = (rate_mbps > 0.0) ? (uint64_t)(rate_mbps * 125000.0) : 0ULL;
-    unsigned int ifidx = if_nametoindex(ifname);
-    if (ifidx == 0u || rate_Bps == 0ULL || burst_bytes == 0u || limit_bytes == 0u)
-        return 1;
-
-    double ticks_per_sec = 15625000.0;
-    FILE *pf = fopen("/proc/net/psched", "r");
-    if (pf) {
-        unsigned int t2us = 0u, us2t = 0u;
-        if (fscanf(pf, "%08x %08x", &t2us, &us2t) == 2 && t2us > 0u && us2t > 0u)
-            ticks_per_sec = 1000000.0 * ((double)us2t / (double)t2us);
-        fclose(pf);
-    }
-    double raw_ticks = ((double)burst_bytes / (double)rate_Bps) * ticks_per_sec + 0.5;
-    uint32_t buffer_ticks = (raw_ticks >= (double)UINT32_MAX) ? UINT32_MAX : ((raw_ticks >= 1.0) ? (uint32_t)raw_ticks : 1u);
-
-    _Alignas(4) uint8_t req_buf[256];
-    memset(req_buf, 0, sizeof(req_buf));
-    size_t msg_len = NLMSG_LENGTH(sizeof(struct tcmsg));
-    struct nlmsghdr *nlh = (struct nlmsghdr *)req_buf;
-    nlh->nlmsg_type = RTM_NEWQDISC;
-    nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE;
-    nlh->nlmsg_seq = 1u;
-
-    struct tcmsg *tcm = (struct tcmsg *)NLMSG_DATA(nlh);
-    tcm->tcm_family = AF_UNSPEC;
-    tcm->tcm_ifindex = (int)ifidx;
-    tcm->tcm_handle = 0u;
-    tcm->tcm_parent = TC_H_ROOT;
-
-    if (!nl_put_attr(req_buf, sizeof(req_buf), &msg_len, TCA_KIND, "tbf", 4u))
-        return 1;
-    size_t nest_off = msg_len;
-    struct nlattr *opts = nl_put_attr(req_buf, sizeof(req_buf), &msg_len, TCA_OPTIONS, NULL, 0u);
-    if (!opts)
-        return 1;
-
-    struct tc_tbf_qopt qopt;
-    memset(&qopt, 0, sizeof(qopt));
-    qopt.rate.cell_log = 3u;
-    qopt.rate.rate = (rate_Bps > UINT32_MAX) ? UINT32_MAX : (uint32_t)rate_Bps;
-    qopt.peakrate.cell_log = 3u;
-    qopt.peakrate.rate = 0u;
-    qopt.limit = limit_bytes;
-    qopt.buffer = buffer_ticks;
-    qopt.mtu = 0u;
-
-    if (!nl_put_attr(req_buf, sizeof(req_buf), &msg_len, TCA_TBF_PARMS, &qopt, sizeof(qopt)) ||
-        !nl_put_attr(req_buf, sizeof(req_buf), &msg_len, TCA_TBF_RATE64, &rate_Bps, sizeof(rate_Bps)) ||
-        !nl_put_attr(req_buf, sizeof(req_buf), &msg_len, TCA_TBF_BURST, &burst_bytes, sizeof(burst_bytes)))
-        return 1;
-
-    opts->nla_len = (uint16_t)(msg_len - nest_off);
-    nlh->nlmsg_len = (uint32_t)msg_len;
-
-    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
-    if (fd < 0)
-        return 1;
-    struct sockaddr_nl local_nl = {.nl_family = AF_NETLINK};
-    struct sockaddr_nl kern_nl = {.nl_family = AF_NETLINK};
-    if (bind(fd, (const struct sockaddr *)&local_nl, sizeof(local_nl)) != 0 ||
-        connect(fd, (const struct sockaddr *)&kern_nl, sizeof(kern_nl)) != 0 || send(fd, req_buf, msg_len, 0) != (ssize_t)msg_len) {
-        close(fd);
-        return 1;
-    }
-
-    _Alignas(4) uint8_t resp_buf[512];
-    ssize_t r = recv(fd, resp_buf, sizeof(resp_buf), 0);
-    close(fd);
-    if (r < (ssize_t)NLMSG_LENGTH(sizeof(struct nlmsgerr)))
-        return 1;
-    const struct nlmsghdr *rnl = (const struct nlmsghdr *)resp_buf;
-    if (rnl->nlmsg_type != NLMSG_ERROR)
-        return 1;
-    const struct nlmsgerr *nerr = (const struct nlmsgerr *)NLMSG_DATA(rnl);
-    return (nerr->error == 0) ? 0 : 1;
-}
-
-/* read root qdisc drop count over RTNETLINK when iproute-tc (/usr/sbin/tc) is absent */
-static int cmd_tbf_drops(int argc, char **argv)
-{
-    if (argc < 3)
-        return 1;
-    unsigned int ifidx = if_nametoindex(argv[2]);
-    if (ifidx == 0u)
-        return 1;
-
-    _Alignas(4) uint8_t req_buf[128];
-    memset(req_buf, 0, sizeof(req_buf));
-    size_t msg_len = NLMSG_LENGTH(sizeof(struct tcmsg));
-    struct nlmsghdr *nlh = (struct nlmsghdr *)req_buf;
-    nlh->nlmsg_type = RTM_GETQDISC;
-    nlh->nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
-    nlh->nlmsg_seq = 1u;
-    nlh->nlmsg_len = (uint32_t)msg_len;
-
-    struct tcmsg *tcm = (struct tcmsg *)NLMSG_DATA(nlh);
-    tcm->tcm_family = AF_UNSPEC;
-    tcm->tcm_ifindex = (int)ifidx;
-
-    int fd = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, NETLINK_ROUTE);
-    if (fd < 0)
-        return 1;
-    struct sockaddr_nl local_nl = {.nl_family = AF_NETLINK};
-    struct sockaddr_nl kern_nl = {.nl_family = AF_NETLINK};
-    if (bind(fd, (const struct sockaddr *)&local_nl, sizeof(local_nl)) != 0 ||
-        connect(fd, (const struct sockaddr *)&kern_nl, sizeof(kern_nl)) != 0 || send(fd, req_buf, msg_len, 0) != (ssize_t)msg_len) {
-        close(fd);
-        return 1;
-    }
-
-    uint64_t drops = 0u;
-    bool found = false;
-    bool done = false;
-    _Alignas(4) uint8_t resp_buf[16384];
-    while (!done) {
-        ssize_t r = recv(fd, resp_buf, sizeof(resp_buf), 0);
-        if (r <= 0)
-            break;
-        size_t rem = (size_t)r;
-        for (const struct nlmsghdr *h = (const struct nlmsghdr *)resp_buf; NLMSG_OK(h, rem); h = NLMSG_NEXT(h, rem)) {
-            if (h->nlmsg_type == NLMSG_DONE) {
-                done = true;
-                break;
-            }
-            if (h->nlmsg_type == NLMSG_ERROR) {
-                close(fd);
-                return 1;
-            }
-            if (h->nlmsg_type != RTM_NEWQDISC || h->nlmsg_len < NLMSG_LENGTH(sizeof(struct tcmsg)))
-                continue;
-            const struct tcmsg *rt = (const struct tcmsg *)NLMSG_DATA(h);
-            if (rt->tcm_ifindex != (int)ifidx || rt->tcm_parent != TC_H_ROOT)
-                continue;
-            const uint8_t *attr_p = (const uint8_t *)rt + NLMSG_ALIGN(sizeof(*rt));
-            const uint8_t *attr_end = (const uint8_t *)h + h->nlmsg_len;
-            while (attr_p + sizeof(struct nlattr) <= attr_end) {
-                const struct nlattr *na = (const struct nlattr *)attr_p;
-                if (na->nla_len < sizeof(struct nlattr) || attr_p + na->nla_len > attr_end)
-                    break;
-                uint16_t atype = na->nla_type & NLA_TYPE_MASK;
-                const uint8_t *pay = attr_p + NLA_HDRLEN;
-                size_t pay_len = na->nla_len - NLA_HDRLEN;
-                if (atype == TCA_STATS2) {
-                    const uint8_t *sp = pay;
-                    const uint8_t *send_p = pay + pay_len;
-                    while (sp + sizeof(struct nlattr) <= send_p) {
-                        const struct nlattr *sa = (const struct nlattr *)sp;
-                        if (sa->nla_len < sizeof(struct nlattr) || sp + sa->nla_len > send_p)
-                            break;
-                        if ((sa->nla_type & NLA_TYPE_MASK) == TCA_STATS_QUEUE &&
-                            sa->nla_len >= NLA_HDRLEN + sizeof(struct gnet_stats_queue)) {
-                            struct gnet_stats_queue qs;
-                            memcpy(&qs, sp + NLA_HDRLEN, sizeof(qs));
-                            drops = qs.drops;
-                            found = true;
-                        }
-                        sp += NLA_ALIGN(sa->nla_len);
-                    }
-                } else if (atype == TCA_STATS && !found && pay_len >= sizeof(struct tc_stats)) {
-                    struct tc_stats ts;
-                    memcpy(&ts, pay, sizeof(ts));
-                    drops = ts.drops;
-                    found = true;
-                }
-                attr_p += NLA_ALIGN(na->nla_len);
-            }
-        }
-    }
-    close(fd);
-    if (!found)
-        return 1;
-    printf("%" PRIu64 "\n", drops);
-    return 0;
-}
-
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <switch|elephant-rx|elephant-tx|tbf|tbf-drops> ...\n", argv[0]);
+        fprintf(stderr, "Usage: %s <switch|elephant-rx|elephant-tx> ...\n", argv[0]);
         return 1;
     }
     if (strcmp(argv[1], "switch") == 0)
@@ -921,10 +715,6 @@ int main(int argc, char **argv)
         return cmd_elephant_rx(argc, argv);
     if (strcmp(argv[1], "elephant-tx") == 0)
         return cmd_elephant_tx(argc, argv);
-    if (strcmp(argv[1], "tbf") == 0)
-        return cmd_tbf(argc, argv);
-    if (strcmp(argv[1], "tbf-drops") == 0)
-        return cmd_tbf_drops(argc, argv);
     fprintf(stderr, "Unknown subcommand: %s\n", argv[1]);
     return 1;
 }
