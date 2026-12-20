@@ -283,35 +283,37 @@ disable_link_offloads() {
 
 install_tbf_qdisc() {
     local ns="$1" dev="$2" rate_mbps="$3"
-    if command -v tc >/dev/null 2>&1 &&
-       ip netns exec "$ns" tc qdisc replace dev "$dev" root tbf rate "${rate_mbps}mbit" burst 32kb limit 4mb 2>/dev/null; then
-        return 0
-    fi
-    ip netns exec "$ns" "$ROOT_DIR/build/clos_switch" tbf "$dev" "$rate_mbps" 32768 4194304 2>/dev/null
+    command -v tc >/dev/null 2>&1 &&
+        ip netns exec "$ns" tc qdisc replace dev "$dev" root tbf rate "${rate_mbps}mbit" burst 32kb limit 4mb 2>/dev/null
 }
 
 read_tbf_drops() {
-    local total=0 entry ns dev d
+    local total=0 entry ns dev d stats
     for entry in "${TBF_LINKS[@]:-}"; do
         [[ -z "$entry" ]] && continue
         ns="${entry%%:*}"
         dev="${entry#*:}"
-        d=""
-        if command -v tc >/dev/null 2>&1; then
-            d="$(ip netns exec "$ns" tc -s qdisc show dev "$dev" root 2>/dev/null | \
-                awk '{for (i=1; i<NF; i++) if ($i == "dropped" || $i == "(dropped") {gsub(/[^0-9]/, "", $(i+1)); print $(i+1); exit}}')" || true
+        if ! stats="$(ip netns exec "$ns" tc -s qdisc show dev "$dev" root 2>/dev/null)"; then
+            echo "ERROR: failed to read kernel sch_tbf drop counter on ${ns}/${dev}" >&2
+            return 1
         fi
-        if [[ -z "$d" ]]; then
-            d="$(ip netns exec "$ns" "$ROOT_DIR/build/clos_switch" tbf-drops "$dev" 2>/dev/null)" || {
-                echo "ERROR: failed to read kernel sch_tbf drop counter on ${ns}/${dev}" >&2
-                return 1
+        d="$(awk '
+            $1 == "qdisc" { tbf = ($2 == "tbf" && $4 == "root") }
+            tbf {
+                for (i=1; i<NF; i++) {
+                    if ($i == "dropped" || $i == "(dropped") {
+                        sub(/,$/, "", $(i+1))
+                        print $(i+1)
+                        exit
+                    }
+                }
             }
-        fi
+        ' <<< "$stats")"
         if [[ ! "$d" =~ ^[0-9]+$ ]]; then
             echo "ERROR: invalid kernel sch_tbf drop counter '${d}' on ${ns}/${dev}" >&2
             return 1
         fi
-        total=$(( total + d ))
+        total=$(( total + 10#$d ))
     done
     echo "$total"
 }

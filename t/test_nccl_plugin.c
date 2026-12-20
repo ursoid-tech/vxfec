@@ -2354,6 +2354,9 @@ static struct {
     unsigned failed_mask;
     unsigned waits;
     unsigned post_dispatch_waits;
+    unsigned failed_ticket_waits;
+    unsigned failed_device_idle;
+    unsigned device_lost_idle;
     unsigned pending_polls;
     unsigned poll_fail_after;
     unsigned quarantine_error_budget;
@@ -2370,6 +2373,8 @@ static struct {
     uint64_t ticket;
     VkSemaphore quarantine_sem;
     uint64_t quarantine_ticket;
+    VkDevice quarantine_device;
+    uint64_t quarantine_last_ticket;
 } test_rq_vk;
 
 static PFN_vkQueueSubmit test_vk_queue_submit;
@@ -2435,6 +2440,8 @@ __attribute__((visibility("default"))) VKAPI_ATTR VkResult VKAPI_CALL vkGetSemap
         test_rq_vk.pending_polls++;
         if (test_rq_vk.poll_fail_after && test_rq_vk.pending_polls >= test_rq_vk.poll_fail_after) {
             test_rq_vk.poll_failed = true;
+            test_rq_vk.quarantine_device = dev;
+            test_rq_vk.quarantine_last_ticket = test_rq_vk.ticket;
             if (!test_rq_vk.quarantine_ticket) {
                 test_rq_vk.quarantine_sem = sem;
                 test_rq_vk.quarantine_ticket = test_rq_vk.ticket;
@@ -2477,11 +2484,20 @@ __attribute__((visibility("default"))) VKAPI_ATTR void VKAPI_CALL vkDestroyBuffe
 __attribute__((visibility("default"))) VKAPI_ATTR VkResult VKAPI_CALL vkDeviceWaitIdle(VkDevice dev)
 {
     pthread_once(&test_vk_once, load_test_vk_symbols);
+    if (test_rq_vk.side) {
+        test_rq_vk.waits++;
+        if (test_rq_vk.dispatched)
+            test_rq_vk.post_dispatch_waits++;
+    }
     VkResult res = test_vk_device_wait_idle(dev);
-    if (test_rq_vk.fail_device_idle)
+    if (test_rq_vk.fail_device_idle) {
+        test_rq_vk.failed_device_idle++;
         return VK_ERROR_UNKNOWN;
-    if (test_rq_vk.force_device_lost_idle && res == VK_SUCCESS)
+    }
+    if (test_rq_vk.force_device_lost_idle && res == VK_SUCCESS) {
+        test_rq_vk.device_lost_idle++;
         return VK_ERROR_DEVICE_LOST;
+    }
     return res;
 }
 
@@ -2496,8 +2512,10 @@ __attribute__((visibility("default"))) VKAPI_ATTR VkResult VKAPI_CALL vkWaitSema
             test_rq_vk.post_dispatch_waits++;
     }
     if (test_rq_vk.fail_ticket_wait && timeout && info->semaphoreCount == 1 && info->pSemaphores[0] == test_rq_vk.semaphore &&
-        info->pValues[0] == test_rq_vk.ticket)
+        info->pValues[0] == test_rq_vk.ticket) {
+        test_rq_vk.failed_ticket_waits++;
         return VK_ERROR_UNKNOWN;
+    }
     return test_vk_wait_semaphores(dev, info, timeout);
 }
 
@@ -3083,12 +3101,13 @@ out:
 
 static bool test_rs8_gpu_poll_error_retirement(const ncclNet_v8_t *net, void (*set_codec)(const char *))
 {
-    enum { POOL_SLOTS = 8 };
+    enum { POOL_SLOTS = 8, CYCLE = POOL_SLOTS + 2 };
     const uint64_t end = test_rq_now_ns() + 10000000000ULL;
     uint8_t handle[NCCL_NET_HANDLE_MAXSIZE] = {0};
     uint8_t *src = malloc(RS8_BYTES), *dst = calloc(1, RS8_BYTES);
     void *lc = NULL, *sc = NULL, *rc = NULL;
     bool ok = false;
+    int pass = -1;
     memset(&test_rq_vk, 0, sizeof(test_rq_vk));
     set_codec("rs8");
     test_rq_expected_k = RS8_K;
@@ -3102,12 +3121,14 @@ static bool test_rs8_gpu_poll_error_retirement(const ncclNet_v8_t *net, void (*s
             goto out;
     }
 
-    /* passes 0..7: quarantine all 8 async pool slots via poll failure -> 0 RX buffer destructions;
-     * pass 8: pool exhausted -> 0 new RX GPU submits, clean CPU fallback, still 0 RX buffer destructions;
-     * pass 9: clear quarantine -> reaps all 8 retired plans (vkDestroyBuffer >= 9) and resumes GPU decode;
-     * pass 10: permanent poll error -> stays quarantined across closeRecv until dlclose wait_idle */
-    for (int pass = 0; pass < POOL_SLOTS + 3; pass++) {
+    /* Two full cycles quarantine all eight slots, verify CPU fallback, then
+     * wait for real GPU completion and verify clean recovery (passes 9 and 19).
+     * Pass 20 leaves one failed job quarantined for close/dlclose coverage. */
+    for (pass = 0; pass <= 2 * CYCLE; pass++) {
         int tag = 520 + pass;
+        int phase = pass % CYCLE;
+        bool inject_error = phase < POOL_SLOTS;
+        bool expect_submit = phase != POOL_SLOTS;
         for (size_t i = 0; i < RS8_BYTES; i++)
             src[i] = (uint8_t)((i * 59u + (size_t)pass * 97u + 13u) & 0xffu);
         memset(dst, 0, RS8_BYTES);
@@ -3125,27 +3146,9 @@ static bool test_rs8_gpu_poll_error_retirement(const ncclNet_v8_t *net, void (*s
         test_rq_vk.poll_failed = false;
         test_rq_vk.ticket = 0;
         unsigned prev_submits = test_rq_vk.rx_submits;
-        unsigned prev_rx_destroyed = test_rq_vk.rx_destroyed_buffers;
-
-        if (pass < POOL_SLOTS) {
-            test_rq_vk.hold_side = RQ_RX;
-            test_rq_vk.poll_fail_after = 2u;
-            test_rq_vk.quarantine_error_budget = 1u;
-        } else if (pass == POOL_SLOTS) {
-            test_rq_vk.hold_side = 0;
-            test_rq_vk.poll_fail_after = 0;
-            test_rq_vk.quarantine_error_budget = 0;
-        } else if (pass == POOL_SLOTS + 1) {
-            test_rq_vk.quarantine_error_budget = 0;
-            test_rq_vk.hold_side = 0;
-            test_rq_vk.poll_fail_after = 0;
-        } else {
-            test_rq_vk.quarantine_ticket = 0;
-            test_rq_vk.quarantine_sem = VK_NULL_HANDLE;
-            test_rq_vk.hold_side = RQ_RX;
-            test_rq_vk.poll_fail_after = 2u;
-            test_rq_vk.quarantine_error_budget = 1u;
-        }
+        test_rq_vk.hold_side = inject_error ? RQ_RX : 0;
+        test_rq_vk.poll_fail_after = inject_error ? 2u : 0u;
+        test_rq_vk.quarantine_error_budget = inject_error ? 1u : 0u;
 
         rq_test_transfer xfer;
         memset(&xfer, 0, sizeof(xfer));
@@ -3173,7 +3176,23 @@ static bool test_rs8_gpu_poll_error_retirement(const ncclNet_v8_t *net, void (*s
                     goto out;
             }
             if (!xfer.rx_done) {
-                if (pass == POOL_SLOTS + 1 && test_rq_vk.quarantine_ticket != 0u) {
+                if (phase == POOL_SLOTS + 1 && test_rq_vk.quarantine_ticket != 0u) {
+                    /* The mock hides completion but the GPU may still be busy.
+                     * Wait for the last real ticket outside plugin progress so
+                     * all eight slots can be reaped when we lift the clamp. */
+                    const uint64_t now = test_rq_now_ns();
+                    const VkSemaphoreWaitInfo wait = {
+                        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
+                        .semaphoreCount = 1,
+                        .pSemaphores = &test_rq_vk.quarantine_sem,
+                        .pValues = &test_rq_vk.quarantine_last_ticket,
+                    };
+                    VkResult status = test_vk_wait_semaphores(test_rq_vk.quarantine_device, &wait, now < end ? end - now : 0);
+                    if (status != VK_SUCCESS) {
+                        fprintf(stderr, "FAIL: RS8 quarantine wait (ticket=%llu VkResult=%d)\n",
+                                (unsigned long long)test_rq_vk.quarantine_last_ticket, status);
+                        goto out;
+                    }
                     test_rq_vk.quarantine_ticket = 0;
                     test_rq_vk.quarantine_sem = VK_NULL_HANDLE;
                 }
@@ -3188,27 +3207,14 @@ static bool test_rs8_gpu_poll_error_retirement(const ncclNet_v8_t *net, void (*s
             memcmp(src, dst, RS8_BYTES) != 0)
             goto out;
 
-        if (pass < POOL_SLOTS) {
-            if (!test_rq_vk.dispatched || !test_rq_vk.poll_failed || test_rq_vk.rx_submits != prev_submits + 1u ||
-                test_rq_vk.rx_destroyed_buffers != 0u)
-                goto out;
-        } else if (pass == POOL_SLOTS) {
-            if (test_rq_vk.dispatched || test_rq_vk.waits != 0u || test_rq_vk.rx_submits != prev_submits ||
-                test_rq_vk.rx_destroyed_buffers != 0u)
-                goto out;
-        } else if (pass == POOL_SLOTS + 1) {
-            if (!test_rq_vk.dispatched || test_rq_vk.rx_submits != prev_submits + 1u || test_rq_vk.rx_destroyed_buffers != 0u)
-                goto out;
-        } else {
-            if (!test_rq_vk.dispatched || !test_rq_vk.poll_failed || test_rq_vk.rx_submits != prev_submits + 1u ||
-                test_rq_vk.rx_destroyed_buffers != prev_rx_destroyed)
-                goto out;
-        }
+        if (test_rq_vk.dispatched != expect_submit || test_rq_vk.poll_failed != inject_error ||
+            test_rq_vk.rx_submits != prev_submits + (unsigned)expect_submit || test_rq_vk.rx_destroyed_buffers != 0u)
+            goto out;
     }
 
     /* also verify closeRecv retires an in-flight (poll_status == 0) RS8 GPU job without blocking */
     {
-        int cancel_tag = 540;
+        int cancel_tag = 550;
         memset(dst, 0, RS8_BYTES);
         test_rq_drop_mask = 0;
         test_rq_repair_packets = 0;
@@ -3274,16 +3280,20 @@ out:
         unsigned pre_close_rx_destroyed = test_rq_vk.rx_destroyed_buffers;
         test_rq_vk.post_dispatch_waits = 0;
         test_rq_vk.side = RQ_RX;
-        net->closeRecv(rc);
+        ncclResult_t close_status = net->closeRecv(rc);
         test_rq_vk.side = 0;
-        if (ok && (test_rq_vk.post_dispatch_waits != 0u || test_rq_vk.rx_destroyed_buffers != pre_close_rx_destroyed))
+        if (close_status != ncclSuccess || test_rq_vk.post_dispatch_waits != 0u ||
+            test_rq_vk.rx_destroyed_buffers != pre_close_rx_destroyed)
             ok = false;
     }
     if (lc)
         net->closeListen(lc);
     if (!ok) {
-        fprintf(stderr, "FAIL: RS8 async GPU poll-error retirement / lifetime check (submits=%u rx_destroyed=%u post_waits=%u)\n",
-                test_rq_vk.rx_submits, test_rq_vk.rx_destroyed_buffers, test_rq_vk.post_dispatch_waits);
+        fprintf(stderr,
+                "FAIL: RS8 async GPU poll-error retirement / lifetime check "
+                "(pass=%d submits=%u rx_destroyed=%u post_waits=%u dispatched=%d poll_failed=%d polls=%u)\n",
+                pass, test_rq_vk.rx_submits, test_rq_vk.rx_destroyed_buffers, test_rq_vk.post_dispatch_waits, test_rq_vk.dispatched,
+                test_rq_vk.poll_failed, test_rq_vk.pending_polls);
         memset(&test_rq_vk, 0, sizeof(test_rq_vk));
     } else {
         /* keep quarantine_ticket + held ticket active into dlclose() under simulated DEVICE_LOST wait_idle */
@@ -3348,8 +3358,10 @@ static bool test_vk_wait_failure_preserves_ownership(vxfec_vk_ctx *ctx)
 
 static int run_rq_gpu_progress_tests(void)
 {
+    /* The fault hooks attribute submissions to the calling thread's current TX/RX operation. */
     if (setenv("VXFEC_NCCL_VULKAN", "2", 1) != 0 || setenv("VXFEC_NCCL_MTU_SYM", "1280", 1) != 0 ||
-        setenv("VXFEC_NCCL_SLICE_KB", "0", 1) != 0 || setenv("VXFEC_NCCL_CODEC", "auto", 1) != 0)
+        setenv("VXFEC_NCCL_SLICE_KB", "0", 1) != 0 || setenv("VXFEC_NCCL_CODEC", "auto", 1) != 0 ||
+        setenv("VXFEC_NCCL_RAIL_WORKERS", "0", 1) != 0)
         return 1;
     int vk_status = VXFEC_VK_ERROR;
     vxfec_vk_ctx *ctx = vxfec_vk_ctx_new_status(&vk_status);
@@ -3444,11 +3456,9 @@ static bool test_rq_wire_selection(const ncclNet_v8_t *net, void (*set_codec)(co
                               .conn_id = hello.conn_id};
         if (sendto(fd, &bad_ack, sizeof(bad_ack), 0, (struct sockaddr *)&peer, plen) != sizeof(bad_ack))
             goto out;
-        void *tmp_sc = NULL;
-        if (net->connect(0, handle, &tmp_sc, NULL) != ncclSuccess || tmp_sc != NULL) {
-            sc = tmp_sc;
+        /* The output slot identifies the pending connection that received bad_ack. */
+        if (net->connect(0, handle, &sc, NULL) != ncclSuccess || sc != NULL)
             goto out;
-        }
         /* emulate legacy byte-5 88-byte HELLO_ACK (carries GF2 | SLICE at byte 5 when features==0) */
         bool legacy_byte5_ack = (mode != NULL) || allow_slice;
         uint8_t feat_bits = (uint8_t)((allow_gf2 ? 1u : 0u) | (allow_slice ? 4u : 0u));
@@ -3484,7 +3494,8 @@ static bool test_rq_wire_selection(const ncclNet_v8_t *net, void (*set_codec)(co
         if (n >= (ssize_t)sizeof(test_wire_hdr_t)) {
             test_wire_hdr_t hdr;
             memcpy(&hdr, pkt, sizeof(hdr));
-            if (hdr.magic == h.magic && hdr.pkt_type == 3u) {
+            /* A retried HELLO puts its cookie where DATA carries the packet type. */
+            if (hdr.magic == h.magic && hdr.cookie == h.cookie && hdr.pkt_type == 3u) {
                 if (expect_sliced) {
                     ok = (hdr.K == 128u) && ((hdr.flags & 0x40u) == 0x40u) && ((hdr.flags & 0x0fu) == 0x02u);
                 } else {
@@ -6207,22 +6218,27 @@ static bool test_close_direct_gpu(const ncclNet_v8_t *net, void **comm, unsigned
     test_rq_vk.side = side;
     test_rq_vk.fail_ticket_wait = true;
     test_rq_vk.fail_device_idle = true;
-    unsigned before = test_rq_vk.waits;
+    unsigned tickets_before = test_rq_vk.failed_ticket_waits;
+    unsigned idle_before = test_rq_vk.failed_device_idle;
+    VkSemaphore semaphore = test_rq_vk.semaphore;
+    uint64_t ticket = test_rq_vk.ticket;
     ncclResult_t first = close_comm(*comm);
     if (first == ncclSuccess) {
         *comm = NULL;
         return false;
     }
-    if (first != ncclSystemError || test_rq_vk.waits == before)
+    if (first != ncclSystemError || test_rq_vk.failed_ticket_waits != tickets_before + 1u ||
+        test_rq_vk.failed_device_idle != idle_before + 1u || test_rq_vk.semaphore != semaphore || test_rq_vk.ticket != ticket)
         return false;
 
     /* DEVICE_LOST from the idle fence confirms all queues have stopped. */
     test_rq_vk.fail_device_idle = false;
     test_rq_vk.force_device_lost_idle = true;
+    unsigned lost_before = test_rq_vk.device_lost_idle;
     if (close_comm(*comm) != ncclSuccess)
         return false;
     *comm = NULL;
-    return true;
+    return test_rq_vk.failed_ticket_waits == tickets_before + 2u && test_rq_vk.device_lost_idle == lost_before + 1u;
 }
 
 /* A failed poll cannot return the direct buffer to NCCL until the ticket
@@ -6339,10 +6355,118 @@ static bool test_gpu_repair_partial_post(const ncclNet_v8_t *net, vxfec_send_com
     return false;
 }
 
+/* Keep the 32 KiB CPU repair batch independent of earlier loss and pacing feedback. */
+static bool test_ibv_cpu_repair_batch(const ncclNet_v8_t *net, test_get_stats_ex_fn get_stats_ex, void (*reset_stats)(void),
+                                      void (*set_codec)(const char *))
+{
+    vxfec_nccl_stats_t st = {0};
+    const size_t bytes = 8u * 1024u * 1024u;
+    const size_t symbol_bytes = 32u * 1024u;
+    const size_t expected_sys = bytes / symbol_bytes;
+    uint8_t *tx = (uint8_t *)malloc(bytes);
+    uint8_t *rx = (uint8_t *)calloc(1, bytes);
+    int tx_fd = memfd_create("vxfec_headless_tx8m", MFD_CLOEXEC);
+    int rx_fd = memfd_create("vxfec_headless_rx8m", MFD_CLOEXEC);
+    void *lc = NULL, *sc = NULL, *rc = NULL;
+    void *tmr = NULL, *rmr = NULL;
+    uint8_t handle[NCCL_NET_HANDLE_MAXSIZE] = {0};
+    bool ok = false, payload_ok = false;
+    ncclResult_t send_status = ncclSuccess, recv_status = ncclSuccess;
+    int sent = 0, received = 0, got = 0;
+    uint64_t max_ir = 0u, start_ns = test_rq_now_ns();
+    if (net->listen(0, handle, &lc) == ncclSuccess && lc) {
+        uint64_t deadline = test_rq_now_ns() + 2000000000ULL;
+        while ((!sc || !rc) && test_rq_now_ns() < deadline) {
+            if (!sc && net->connect(0, handle, &sc, NULL) != ncclSuccess)
+                break;
+            if (!rc && net->accept(lc, &rc, NULL) != ncclSuccess)
+                break;
+        }
+    }
+    if (sc && rc && tx && rx && tx_fd >= 0 && rx_fd >= 0 && ftruncate(tx_fd, (off_t)bytes) == 0 &&
+        ftruncate(rx_fd, (off_t)bytes) == 0 && net->regMrDmaBuf(sc, tx, bytes, NCCL_PTR_CUDA, 0u, tx_fd, &tmr) == ncclSuccess &&
+        net->regMrDmaBuf(rc, rx, bytes, NCCL_PTR_CUDA, 0u, rx_fd, &rmr) == ncclSuccess) {
+        vxfec_send_comm_t *sender = sc;
+        /* Hold enough budget for all 256 systematic symbols and >128 repairs.
+         * A fixed floor prevents feedback timing from splitting the repair slice. */
+        const uint64_t window = 2u * bytes;
+        harq_pacer_t *pacer = &sender->pacer;
+        harq_pacer_init(pacer, window, window, window, pacer->min_rate_Bps, pacer->max_rate_Bps, 0u, test_rq_now_ns());
+        pacer->max_burst_bytes = window;
+        pacer->tokens_bytes = (double)window;
+        for (size_t i = 0; i < bytes; i++)
+            tx[i] = (uint8_t)((i * 53u + 17u + i / symbol_bytes) & 0xffu);
+        memset(rx, 0x5au, bytes);
+        reset_stats();
+        set_codec("rq-gf2");
+        g_mock_ibv.drop_rdma_rem = 170u;
+        void *sreq = NULL, *rreq = NULL, *rptr = rx;
+        int capacity = (int)bytes, tag = 815;
+        recv_status = net->irecv(rc, 1, &rptr, &capacity, &tag, &rmr, &rreq);
+        if (recv_status == ncclSuccess && rreq)
+            send_status = net->isend(sc, tx, (int)bytes, tag, tmr, &sreq);
+        if (recv_status == ncclSuccess && rreq && send_status == ncclSuccess && sreq) {
+            uint64_t deadline = test_rq_now_ns() + 10000000000ULL;
+            /* A progress call may contain multiple repair slices. Pair its counter
+             * delta with tx_paced_slices == 0 to reject a capped 128+tail split. */
+            uint64_t prev_ir = 0u;
+            while ((!sent || !received) && test_rq_now_ns() < deadline) {
+                if (!sent) {
+                    send_status = net->test(sreq, &sent, NULL);
+                    get_stats_ex(&st, sizeof(st));
+                    uint64_t delta = st.tx_harq_ir_pkts - prev_ir;
+                    if (delta > max_ir)
+                        max_ir = delta;
+                    prev_ir = st.tx_harq_ir_pkts;
+                    if (send_status != ncclSuccess)
+                        break;
+                }
+                if (!received && (recv_status = net->test(rreq, &received, &got)) != ncclSuccess)
+                    break;
+            }
+            get_stats_ex(&st, sizeof(st));
+            payload_ok = memcmp(tx, rx, bytes) == 0;
+            ok = send_status == ncclSuccess && recv_status == ncclSuccess && sent && received && got == (int)bytes && payload_ok &&
+                 !g_mock_ibv.drop_rdma_rem && sender->ibv_rep_mr && st.tx_harq_ir_pkts >= 135u && max_ir > VXFEC_UDP_TX_BATCH &&
+                 st.tx_paced_slices == 0u && st.tx_sys_pkts == expected_sys && st.rx_rq_decodes >= 1u;
+        }
+        set_codec(NULL);
+    }
+    if (!ok)
+        fprintf(stderr,
+                "FAIL: >128 32 KiB CPU repair batch via ibv_rep_mr "
+                "(done=%d/%d status=%d/%d bytes=%d payload=%d elapsed_ms=%llu drops_left=%u "
+                "sys=%llu expected_sys=%zu proactive=%llu ir=%llu max_progress_ir=%llu paced_slices=%llu rq_decodes=%llu)\n",
+                sent, received, send_status, recv_status, got, payload_ok,
+                (unsigned long long)((test_rq_now_ns() - start_ns) / 1000000u), g_mock_ibv.drop_rdma_rem,
+                (unsigned long long)st.tx_sys_pkts, expected_sys, (unsigned long long)st.tx_proactive_rep_pkts,
+                (unsigned long long)st.tx_harq_ir_pkts, (unsigned long long)max_ir, (unsigned long long)st.tx_paced_slices,
+                (unsigned long long)st.rx_rq_decodes);
+    g_mock_ibv.drop_rdma_rem = 0u;
+    if (tx_fd >= 0)
+        close(tx_fd);
+    if (rx_fd >= 0)
+        close(rx_fd);
+    if (rmr)
+        net->deregMr(rc, rmr);
+    if (tmr)
+        net->deregMr(sc, tmr);
+    if (sc)
+        net->closeSend(sc);
+    if (rc)
+        net->closeRecv(rc);
+    if (lc)
+        net->closeListen(lc);
+    free(rx);
+    free(tx);
+    return ok;
+}
+
 static int run_ibv_mock_tests(void)
 {
     if (setenv("VXFEC_IBV_LIB_PATH", "self", 1) != 0 || setenv("VXFEC_NCCL_BACKEND", "ibv", 1) != 0 ||
-        setenv("VXFEC_NCCL_PORTS", "4", 1) != 0 || setenv("VXFEC_NCCL_VULKAN", "0", 1) != 0)
+        setenv("VXFEC_NCCL_PORTS", "4", 1) != 0 || setenv("VXFEC_NCCL_VULKAN", "0", 1) != 0 ||
+        setenv("VXFEC_NCCL_RAIL_WORKERS", "0", 1) != 0)
         return 1;
     unsetenv("VXFEC_NCCL_BIND_IP");
     unsetenv("VXFEC_NCCL_IFNAMES");
@@ -6811,73 +6935,8 @@ static int run_ibv_mock_tests(void)
             goto out;
         }
 
-        /* regression: >128 32 KiB CPU repair symbols via ibv_rep_mr must stay within ihdrs[VXFEC_UDP_TX_BATCH] */
-        const size_t big_h_sz = 8u * 1024u * 1024u;
-        uint8_t *bh_tx = (uint8_t *)malloc(big_h_sz);
-        uint8_t *bh_rx = (uint8_t *)calloc(1, big_h_sz);
-        int btfd2 = memfd_create("vxfec_headless_tx8m", MFD_CLOEXEC);
-        int brfd2 = memfd_create("vxfec_headless_rx8m", MFD_CLOEXEC);
-        void *bh_tmr = NULL, *bh_rmr = NULL;
-        bool big_rep_ok = false;
-        if (bh_tx && bh_rx && btfd2 >= 0 && brfd2 >= 0 && ftruncate(btfd2, (off_t)big_h_sz) == 0 &&
-            ftruncate(brfd2, (off_t)big_h_sz) == 0 &&
-            net->regMrDmaBuf(sc, bh_tx, big_h_sz, NCCL_PTR_CUDA, 0u, btfd2, &bh_tmr) == ncclSuccess &&
-            net->regMrDmaBuf(rc, bh_rx, big_h_sz, NCCL_PTR_CUDA, 0u, brfd2, &bh_rmr) == ncclSuccess) {
-            for (size_t i = 0; i < big_h_sz; i++)
-                bh_tx[i] = (uint8_t)((i * 53u + 17u) & 0xffu);
-            memset(bh_rx, 0x5au, big_h_sz);
-            reset_stats();
-            set_codec("rq-gf2");
-            g_mock_ibv.drop_rdma_rem = 170u;
-            void *bhsreq = NULL, *bhrreq = NULL, *bhrptr = bh_rx;
-            int bhcap = (int)big_h_sz, bhtag = 815, bhsd = 0, bhrd = 0, bhgot = 0;
-            if (net->irecv(rc, 1, &bhrptr, &bhcap, &bhtag, &bh_rmr, &bhrreq) == ncclSuccess && bhrreq &&
-                net->isend(sc, bh_tx, (int)big_h_sz, bhtag, bh_tmr, &bhsreq) == ncclSuccess && bhsreq) {
-                for (int spin = 0; spin < 200000 && (!bhsd || !bhrd); spin++) {
-                    if (!bhsd && net->test(bhsreq, &bhsd, NULL) != ncclSuccess)
-                        break;
-                    if (!bhrd && net->test(bhrreq, &bhrd, &bhgot) != ncclSuccess)
-                        break;
-                    if ((spin & 63) == 63)
-                        usleep(100);
-                }
-                get_stats_ex(&st, sizeof(st));
-                big_rep_ok = bhsd && bhrd && bhgot == (int)big_h_sz && memcmp(bh_tx, bh_rx, big_h_sz) == 0 &&
-                             st.tx_harq_ir_pkts >= 135u && st.rx_rq_decodes >= 1u;
-                /* decay sc->loss_ewma after 55% synthetic erasure test */
-                for (int d = 0; big_rep_ok && d < 64; d++) {
-                    void *ds = NULL, *dr = NULL, *dp = bh_rx;
-                    int dcap = 64, dtag = 816, dsd = 0, drd = 0, dgot = 0;
-                    if (net->irecv(rc, 1, &dp, &dcap, &dtag, &bh_rmr, &dr) != ncclSuccess ||
-                        net->isend(sc, bh_tx, 64, dtag, bh_tmr, &ds) != ncclSuccess) {
-                        big_rep_ok = false;
-                        break;
-                    }
-                    while (!dsd || !drd) {
-                        if (!dsd)
-                            (void)net->test(ds, &dsd, NULL);
-                        if (!drd)
-                            (void)net->test(dr, &drd, &dgot);
-                    }
-                }
-            }
-            g_mock_ibv.drop_rdma_rem = 0u;
-            set_codec(NULL);
-        }
-        if (btfd2 >= 0)
-            close(btfd2);
-        if (brfd2 >= 0)
-            close(brfd2);
-        if (bh_rmr)
-            net->deregMr(rc, bh_rmr);
-        if (bh_tmr)
-            net->deregMr(sc, bh_tmr);
-        free(bh_rx);
-        free(bh_tx);
-        if (!big_rep_ok) {
-            fprintf(stderr, "FAIL: >128 32 KiB CPU repair batch via ibv_rep_mr failed\n");
+        if (!test_ibv_cpu_repair_batch(net, get_stats_ex, reset_stats, set_codec))
             goto out;
-        }
     }
 
     /* 1d) verify lost PKT_DONE on RDMA completes sreq even when caller stops polling rc after rreq finishes */
@@ -7874,21 +7933,29 @@ out:
 }
 #endif
 
-static int count_self_threads(void)
+/* A joined thread can briefly remain in /proc, and older retired listeners
+ * can disappear during this test. Track identities instead of a global count. */
+static int count_new_threads(struct dirent **baseline, int count)
 {
-    FILE *fp = fopen("/proc/self/status", "r");
-    if (!fp)
+    DIR *dp = opendir("/proc/self/task");
+    if (!dp)
         return -1;
-    char line[256];
-    int thr = -1;
-    while (fgets(line, sizeof(line), fp)) {
-        if (strncmp(line, "Threads:", 8) == 0) {
-            thr = atoi(line + 8);
-            break;
-        }
+    int extra = 0;
+    struct dirent *de;
+    errno = 0;
+    while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.')
+            continue;
+        int i = 0;
+        while (i < count && strcmp(de->d_name, baseline[i]->d_name) != 0)
+            i++;
+        if (i == count)
+            extra++;
     }
-    fclose(fp);
-    return thr;
+    if (errno)
+        extra = -1;
+    closedir(dp);
+    return extra;
 }
 
 static int count_self_fds(void)
@@ -8179,11 +8246,12 @@ static bool test_lost_done_and_send_abort_and_close_listen(const ncclNet_v8_t *n
 
     /* 3c) 6 closed listeners must reap their threads and FDs as soon as their handshakes are confirmed */
     {
-        int base_thr = count_self_threads();
-        int base_fds = count_self_fds();
         void *scs[6] = {0}, *rcs[6] = {0};
-        bool reap_ok = (base_thr > 0 && base_fds > 0);
-        int one_pair_fds = 0;
+        struct dirent **baseline = NULL;
+        int base_threads = scandir("/proc/self/task", &baseline, NULL, NULL);
+        int base_fds = count_self_fds(), expected_fds = base_fds;
+        int post_fds = -1, extra_threads = -1;
+        bool reap_ok = base_threads > 0 && base_fds > 0;
 
         for (int c = 0; c < 6 && reap_ok; c++) {
             uint8_t h[NCCL_NET_HANDLE_MAXSIZE] = {0};
@@ -8192,6 +8260,9 @@ static bool test_lost_done_and_send_abort_and_close_listen(const ncclNet_v8_t *n
                 reap_ok = false;
                 break;
             }
+            test_handle_t handle;
+            memcpy(&handle, h, sizeof(handle));
+            expected_fds += 2 * ((int)handle.num_ports + 1); /* two UDP comms, no listener */
             uint64_t dl = test_rq_now_ns() + 2000000000ULL;
             while ((!scs[c] || !rcs[c]) && test_rq_now_ns() < dl) {
                 if (!scs[c] && net->connect(0, h, &scs[c], NULL) != ncclSuccess) {
@@ -8211,8 +8282,8 @@ static bool test_lost_done_and_send_abort_and_close_listen(const ncclNet_v8_t *n
             uint32_t tv = 0x9000u + (uint32_t)c, rv = 0u;
             void *sq = NULL, *rq = NULL, *rp = &rv;
             int sz = (int)sizeof(rv), tag = 940 + c, sd = 0, rd = 0, got = 0;
-            if (net->irecv(rcs[c], 1, &rp, &sz, &tag, NULL, &rq) != ncclSuccess ||
-                net->isend(scs[c], &tv, sz, tag, NULL, &sq) != ncclSuccess) {
+            if (net->irecv(rcs[c], 1, &rp, &sz, &tag, NULL, &rq) != ncclSuccess || !rq ||
+                net->isend(scs[c], &tv, sz, tag, NULL, &sq) != ncclSuccess || !sq) {
                 reap_ok = false;
                 break;
             }
@@ -8223,25 +8294,37 @@ static bool test_lost_done_and_send_abort_and_close_listen(const ncclNet_v8_t *n
                 if (!rd && net->test(rq, &rd, &got) != ncclSuccess)
                     break;
             }
-            if (!sd || !rd || rv != tv)
+            if (!sd || !rd || got != sz || rv != tv)
                 reap_ok = false;
-            if (c == 0 && reap_ok) {
-                usleep(2000);
-                one_pair_fds = count_self_fds() - base_fds;
-            }
         }
-        usleep(5000);
-        int post_thr = count_self_threads();
-        int post_fds = count_self_fds();
+        /* Keep all comms open: closing them would also reap an incorrectly retained
+         * listener. Wait for actual teardown, including the join and all three FDs. */
+        uint64_t reap_deadline = test_rq_now_ns() + 2000000000ULL;
+        while (reap_ok) {
+            extra_threads = count_new_threads(baseline, base_threads);
+            post_fds = count_self_fds();
+            if (extra_threads == 0 && post_fds == expected_fds)
+                break;
+            if (extra_threads < 0 || post_fds < 0 || test_rq_now_ns() >= reap_deadline) {
+                reap_ok = false;
+                break;
+            }
+            usleep(1000);
+        }
+        for (int i = 0; i < base_threads; i++)
+            free(baseline[i]);
+        free(baseline);
         for (int c = 0; c < 6; c++) {
             if (scs[c])
                 net->closeSend(scs[c]);
             if (rcs[c])
                 net->closeRecv(rcs[c]);
         }
-        if (!reap_ok || post_thr != base_thr || one_pair_fds <= 0 || post_fds != base_fds + 6 * one_pair_fds) {
-            fprintf(stderr, "FAIL: retired listeners leaked threads/FDs (thr %d->%d, fds %d->%d, 1pair=%d)\n", base_thr, post_thr,
-                    base_fds, post_fds, one_pair_fds);
+        if (!reap_ok) {
+            fprintf(stderr,
+                    "FAIL: retired listeners leaked resources or failed transfer validation "
+                    "(new threads=%d, fds=%d expected=%d)\n",
+                    extra_threads, post_fds, expected_fds);
             return false;
         }
     }
