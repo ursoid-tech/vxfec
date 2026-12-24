@@ -498,8 +498,7 @@ void vxf_init_send_comm_pacer(vxfec_send_comm_t *sc, uint64_t now_ns)
         sc->pacer.target_cwnd_bytes = sc->pacer.cwnd_bytes;
     } else if (is_ibv && !has_cwnd_ovr && max_rate_Bps < 2000000000ULL) {
         uint64_t sim_delay_ns = vxf_sim_delay_ns();
-        uint64_t rtt_est_ns = (sim_delay_ns > 0u) ? (2ULL * sim_delay_ns)
-                              : ((sc->hs_rtt_ns > 0u) ? sc->hs_rtt_ns : 3000000ULL);
+        uint64_t rtt_est_ns = (sim_delay_ns > 0u) ? (2ULL * sim_delay_ns) : ((sc->hs_rtt_ns > 0u) ? sc->hs_rtt_ns : 3000000ULL);
         uint64_t bdp_bytes = (uint64_t)((double)max_rate_Bps * (double)(rtt_est_ns + target_qdelay_ns) * 1e-9);
         if (bdp_bytes < 512ULL * 1024ULL)
             bdp_bytes = 512ULL * 1024ULL;
@@ -734,21 +733,76 @@ static uint64_t tx_tail_rto_ns(const vxfec_send_comm_t *comm)
     return clamp_u64(2ULL * srtt + 250000ULL, 500000ULL, hi);
 }
 
-static uint64_t rx_reorder_grace_ns(const vxfec_recv_comm_t *comm)
+#define VXFEC_REORDER_BUCKET_NS 2000000000ULL
+
+static void rx_reorder_peak_advance(vxfec_reorder_peak_t *pk, uint64_t now_ns)
 {
-    uint64_t srtt = (comm && comm->peer_srtt_ns > 0u) ? comm->peer_srtt_ns : 200000ULL;
-    if (srtt > 15000000ULL)
-        return clamp_u64((srtt * 4ULL) / 5ULL, 50000ULL, 35000000ULL);
-    return clamp_u64(srtt / 2ULL, 50000ULL, 2000000ULL);
+    if (!now_ns)
+        return;
+    if (!pk->bucket_start_ns) {
+        pk->bucket_start_ns = now_ns;
+        return;
+    }
+    if (now_ns < pk->bucket_start_ns)
+        return;
+    uint64_t elapsed = now_ns - pk->bucket_start_ns;
+    if (elapsed >= 2ULL * VXFEC_REORDER_BUCKET_NS) {
+        pk->prev_max_ns = 0u;
+        pk->curr_max_ns = 0u;
+        pk->bucket_start_ns = now_ns;
+    } else if (elapsed >= VXFEC_REORDER_BUCKET_NS) {
+        pk->prev_max_ns = pk->curr_max_ns;
+        pk->curr_max_ns = 0u;
+        pk->bucket_start_ns += VXFEC_REORDER_BUCKET_NS;
+    }
 }
 
-static uint64_t rx_fb_cooldown_ns(const vxfec_recv_comm_t *comm)
+static void rx_reorder_peak_record(vxfec_recv_comm_t *comm, uint64_t lag_ns, uint64_t now_ns)
+{
+    if (!comm || !lag_ns || !now_ns)
+        return;
+    if (lag_ns > 35000000ULL)
+        lag_ns = 35000000ULL;
+    vxfec_reorder_peak_t *pk = &comm->reorder_peak;
+    rx_reorder_peak_advance(pk, now_ns);
+    if (lag_ns > pk->curr_max_ns)
+        pk->curr_max_ns = lag_ns;
+}
+
+static uint64_t rx_reorder_peak_ns(vxfec_recv_comm_t *comm, uint64_t now_ns)
+{
+    if (!comm)
+        return 0u;
+    vxfec_reorder_peak_t *pk = &comm->reorder_peak;
+    if (now_ns)
+        rx_reorder_peak_advance(pk, now_ns);
+    return (pk->curr_max_ns > pk->prev_max_ns) ? pk->curr_max_ns : pk->prev_max_ns;
+}
+
+static uint64_t rx_reorder_grace_ns(vxfec_recv_comm_t *comm, uint64_t now_ns)
+{
+    uint64_t srtt = (comm && comm->peer_srtt_ns > 0u) ? comm->peer_srtt_ns : 200000ULL;
+    uint64_t peak = rx_reorder_peak_ns(comm, now_ns);
+    if (peak == 0u)
+        return 50000ULL;
+    uint64_t cap = clamp_u64((srtt * 4ULL) / 5ULL, 50000ULL, 35000000ULL);
+    return clamp_u64(peak + (peak >> 2u) + 250000ULL, 50000ULL, cap);
+}
+
+static uint64_t rx_fb_cooldown_ns(vxfec_recv_comm_t *comm, uint64_t now_ns)
 {
     if (!comm || comm->peer_srtt_ns == 0u)
         return (comm && comm->num_ports > 1u) ? 1000000ULL : 300000ULL;
     uint64_t srtt = comm->peer_srtt_ns;
+    uint64_t peak = rx_reorder_peak_ns(comm, now_ns);
+    uint64_t peak_cap = (srtt * 4ULL) / 5ULL;
+    if (peak > peak_cap)
+        peak = peak_cap;
+    uint64_t margin = srtt >> 1u;
+    if (peak > margin)
+        margin = peak;
     uint64_t hi = (srtt > 15000000ULL) ? 150000000ULL : 20000000ULL;
-    return clamp_u64(srtt + (srtt >> 1u), 200000ULL, hi);
+    return clamp_u64(srtt + margin, 200000ULL, hi);
 }
 
 static uint64_t rx_idle_tail_ns(const vxfec_recv_comm_t *comm)
@@ -759,11 +813,18 @@ static uint64_t rx_idle_tail_ns(const vxfec_recv_comm_t *comm)
 }
 
 /* match SACK feedback floor (200 us) for fair Go-Back-N baseline comparisons */
-static uint64_t rx_gbn_cooldown_ns(const vxfec_recv_comm_t *comm)
+static uint64_t rx_gbn_cooldown_ns(vxfec_recv_comm_t *comm, uint64_t now_ns)
 {
     uint64_t srtt = (comm && comm->peer_srtt_ns > 0u) ? comm->peer_srtt_ns : 200000ULL;
+    uint64_t peak = rx_reorder_peak_ns(comm, now_ns);
+    uint64_t peak_cap = (srtt * 4ULL) / 5ULL;
+    if (peak > peak_cap)
+        peak = peak_cap;
+    uint64_t margin = srtt >> 1u;
+    if (peak > margin)
+        margin = peak;
     uint64_t hi = (srtt > 15000000ULL) ? 150000000ULL : 20000000ULL;
-    return clamp_u64(srtt + (srtt >> 1u), 200000ULL, hi);
+    return clamp_u64(srtt + margin, 200000ULL, hi);
 }
 
 /* The contiguous mmsghdr array is followed by iovec pairs and wire headers. */
@@ -3498,20 +3559,28 @@ static void rx_record_port_arrival_skew(vxfec_recv_comm_t *comm, vxfec_rx_slot_t
 {
     if (!comm || !slot || now_ns == 0u || port >= VXFEC_MAX_PORTS || port >= 32u)
         return;
-    if (comm->num_ports <= 1u && comm->ibv_ep == NULL)
-        return;
-    if (slot->K < 8u)
+    bool multi_path = (comm->num_ports > 1u || comm->ibv_ep != NULL);
+    if (esi < slot->K && !multi_path && comm->peer_srtt_ns <= 2000000ULL && !slot->tail_seen && slot->first_proactive_rx_ns == 0u)
         return;
 
     uint64_t obs_ns = (comm->prev_rx_poll_ns > 0u && comm->prev_rx_poll_ns <= now_ns) ? comm->prev_rx_poll_ns : now_ns;
     uint64_t earliest_later_ns = 0u;
 
     if (esi < slot->K) {
-        if (slot->sys_retx_requested)
-            return;
         if (slot->sys_bitmap && (slot->sys_bitmap[esi >> 3u] & (1u << (esi & 7u))) != 0u)
             return;
-        earliest_later_ns = rx_later_batch_time(slot, esi, now_ns);
+        if (slot->sys_retx_requested) {
+            /* a straggler well under one RTT after tail and feedback cannot be a retransmission */
+            uint64_t max_orig_ns = (comm->peer_srtt_ns * 3ULL) / 4ULL;
+            if (slot->tail_seen && slot->tail_seen_ns > 0u && slot->last_fb_ns > 0u && max_orig_ns > 0u &&
+                obs_ns > slot->tail_seen_ns && obs_ns >= slot->last_fb_ns && (obs_ns - slot->tail_seen_ns) < max_orig_ns &&
+                (obs_ns - slot->last_fb_ns) < max_orig_ns) {
+                rx_reorder_peak_record(comm, obs_ns - slot->tail_seen_ns, now_ns);
+            }
+            return;
+        }
+        if (multi_path || comm->peer_srtt_ns > 2000000ULL)
+            earliest_later_ns = rx_later_batch_time(slot, esi, now_ns);
         if (slot->first_proactive_rx_ns != 0u && (earliest_later_ns == 0u || slot->first_proactive_rx_ns < earliest_later_ns))
             earliest_later_ns = slot->first_proactive_rx_ns;
         if (slot->tail_seen && slot->tail_seen_ns != 0u && (earliest_later_ns == 0u || slot->tail_seen_ns < earliest_later_ns))
@@ -3528,6 +3597,12 @@ static void rx_record_port_arrival_skew(vxfec_recv_comm_t *comm, vxfec_rx_slot_t
     if (earliest_later_ns == 0u)
         return;
 
+    uint64_t lag_ns = (obs_ns > earliest_later_ns) ? (obs_ns - earliest_later_ns) : 0u;
+    if (lag_ns > 0u)
+        rx_reorder_peak_record(comm, lag_ns, now_ns);
+
+    if (!multi_path || slot->K < 8u)
+        return;
     uint64_t thresh_ns = rx_skew_thresh_ns(comm);
     if (thresh_ns == 0u)
         return;
@@ -3535,8 +3610,6 @@ static void rx_record_port_arrival_skew(vxfec_recv_comm_t *comm, vxfec_rx_slot_t
         comm->post_done_hits[port] = 0u;
         return;
     }
-
-    uint64_t lag_ns = obs_ns - earliest_later_ns;
     if (lag_ns < thresh_ns)
         return;
     if (slot->port_skew_hits[port] < 255u)
@@ -3570,19 +3643,22 @@ static bool rx_record_post_done_arrival(vxfec_recv_comm_t *comm, uint32_t msg_se
     if (lost_changed)
         stats->lost--;
 
-    uint64_t thresh_ns = rx_skew_thresh_ns(comm);
-    if (thresh_ns == 0u)
-        return lost_changed;
     /* A passive worker may dequeue an original long after it arrived. Only a prior
      * poll (or the simulator's delivery timestamp) gives a lower bound on lag. */
     uint64_t obs_ns = comm->prev_rx_poll_ns ? comm->prev_rx_poll_ns : comm->last_rx_poll_ns;
     if (!obs_ns || obs_ns > now_ns)
         return lost_changed;
+    uint64_t lag_ns = (obs_ns > recent->ref_ns) ? (obs_ns - recent->ref_ns) : 0u;
+    if (lag_ns > 0u)
+        rx_reorder_peak_record(comm, lag_ns, now_ns);
+
+    uint64_t thresh_ns = rx_skew_thresh_ns(comm);
+    if (thresh_ns == 0u)
+        return lost_changed;
     if (obs_ns <= recent->ref_ns + (thresh_ns >> 1u)) {
         comm->post_done_hits[port] = 0u;
         return lost_changed;
     }
-    uint64_t lag_ns = obs_ns - recent->ref_ns;
     if (lag_ns < thresh_ns)
         return lost_changed;
 
@@ -3803,7 +3879,7 @@ static void rx_evaluate_slot(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot, uin
         return;
     }
 
-    uint64_t grace_ns = rx_reorder_grace_ns(comm);
+    uint64_t grace_ns = rx_reorder_grace_ns(comm, now_ns);
     if (comm->num_ports > 1u && grace_ns < 250000ULL)
         grace_ns = 250000ULL;
     else if (comm->ibv_ep && grace_ns < 150000ULL)
@@ -3813,13 +3889,13 @@ static void rx_evaluate_slot(vxfec_recv_comm_t *comm, vxfec_rx_slot_t *slot, uin
         uint64_t max_stretch = slot->tail_seen_ns + 32ULL * grace_ns;
         tail_ref_ns = (slot->last_pkt_ns < max_stretch) ? slot->last_pkt_ns : max_stretch;
     }
-    uint64_t fb_cool_ns = rx_fb_cooldown_ns(comm);
+    uint64_t fb_cool_ns = rx_fb_cooldown_ns(comm, now_ns);
     uint64_t idle_tail_ns = rx_idle_tail_ns(comm);
     if (!slot->tail_seen && slot->K >= 16u && idle_tail_ns < 2500000ULL)
         idle_tail_ns = 2500000ULL;
 
     if (slot->flags == WIRE_FLAG_NOFEC_GBN) {
-        uint64_t gbn_cool_ns = rx_gbn_cooldown_ns(comm);
+        uint64_t gbn_cool_ns = rx_gbn_cooldown_ns(comm, now_ns);
         if (!slot->tail_seen && (now_ns - slot->last_pkt_ns) < idle_tail_ns)
             return;
         if (slot->tail_seen && slot->last_fb_ns == 0u && (now_ns - tail_ref_ns) < grace_ns)

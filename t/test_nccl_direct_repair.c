@@ -2215,6 +2215,151 @@ static bool check_reordered_uniform_loss(void)
     return true;
 }
 
+static bool check_measured_reorder_grace(void)
+{
+    bool ok = true;
+    vxfec_recv_comm_t *comm = calloc(1, sizeof(*comm));
+    vxfec_rx_slot_t slot;
+    if (!comm)
+        return false;
+
+    /* clean high-RTT link collapses grace to 50 us instead of waiting 35 ms */
+    comm->num_ports = 1u;
+    comm->peer_srtt_ns = 44000000ULL;
+    uint64_t t0 = 1000000000ULL;
+    if (rx_reorder_grace_ns(comm, t0) != 50000ULL) {
+        fprintf(stderr, "FAIL[rg1]: clean 44ms RTT grace=%llu\n", (unsigned long long)rx_reorder_grace_ns(comm, t0));
+        ok = false;
+    }
+
+    /* single-port, small-K post-tail lag adapts medium-RTT grace past the old 2 ms cap */
+    comm->peer_srtt_ns = 12000000ULL;
+    memset(&slot, 0, sizeof(slot));
+    slot.K = 4u;
+    slot.sys_bitmap = slot.inline_bitmap;
+    slot.tail_seen = true;
+    slot.tail_seen_ns = t0;
+    comm->prev_rx_poll_ns = t0 + 4000000ULL;
+    int64_t saved_qd = atomic_exchange(&vxf_cfg_target_qdelay_us, 0);
+    rx_record_port_arrival_skew(comm, &slot, 0u, 1u, t0 + 4000000ULL);
+    atomic_store(&vxf_cfg_target_qdelay_us, saved_qd);
+    uint64_t g_med = rx_reorder_grace_ns(comm, t0 + 4000000ULL);
+    if (slot.delay_port_mask != 0u || g_med != 5250000ULL) {
+        fprintf(stderr, "FAIL[rg2]: single-port 12ms RTT 4ms lag grace=%llu mask=0x%x\n", (unsigned long long)g_med,
+                slot.delay_port_mask);
+        ok = false;
+    }
+
+    /* low-RTT high-jitter link extends cooldown up to 1.8 * srtt without multi-RTT DC stalls */
+    comm->peer_srtt_ns = 4000000ULL;
+    rx_reorder_peak_record(comm, 5000000ULL, t0 + 5000000ULL);
+    uint64_t cool = rx_fb_cooldown_ns(comm, t0 + 5000000ULL);
+    if (cool != 7200000ULL) {
+        fprintf(stderr, "FAIL[rg3]: 4ms RTT + 5ms peak cooldown=%llu\n", (unsigned long long)cool);
+        ok = false;
+    }
+
+    /* DC Clos 300 us RTT with a 1.5 ms congested elephant spine stays bounded by 0.8 * srtt */
+    memset(&comm->reorder_peak, 0, sizeof(comm->reorder_peak));
+    comm->num_ports = 8u;
+    comm->peer_srtt_ns = 300000ULL;
+    rx_reorder_peak_record(comm, 1500000ULL, t0);
+    uint64_t g_dc = rx_reorder_grace_ns(comm, t0);
+    uint64_t c_dc = rx_fb_cooldown_ns(comm, t0);
+    if (g_dc != 240000ULL || c_dc != 540000ULL) {
+        fprintf(stderr, "FAIL[rg3b]: DC 300us RTT + 1.5ms elephant grace=%llu cool=%llu\n", (unsigned long long)g_dc,
+                (unsigned long long)c_dc);
+        ok = false;
+    }
+
+    /* LEO+backup 25 ms skew clamps at 0.8 * srtt (28 ms), persists 1 bucket, decays after 2 */
+    memset(&comm->reorder_peak, 0, sizeof(comm->reorder_peak));
+    comm->num_ports = 4u;
+    comm->peer_srtt_ns = 35000000ULL;
+    rx_reorder_peak_record(comm, 25000000ULL, t0);
+    if (rx_reorder_grace_ns(comm, t0 + VXFEC_REORDER_BUCKET_NS) != 28000000ULL) {
+        fprintf(stderr, "FAIL[rg4a]: LEO 25ms skew grace after 1 bucket=%llu\n",
+                (unsigned long long)rx_reorder_grace_ns(comm, t0 + VXFEC_REORDER_BUCKET_NS));
+        ok = false;
+    }
+    if (rx_reorder_grace_ns(comm, t0 + 2ULL * VXFEC_REORDER_BUCKET_NS) != 50000ULL) {
+        fprintf(stderr, "FAIL[rg4b]: LEO grace did not decay after 2 buckets=%llu\n",
+                (unsigned long long)rx_reorder_grace_ns(comm, t0 + 2ULL * VXFEC_REORDER_BUCKET_NS));
+        ok = false;
+    }
+
+    /* post-SACK straggler (< 0.75 * srtt) bootstraps grace without flagging delay_port_mask,
+     * while a real SACK retransmission (~1 RTT or multi-round after SACK #2) must not poison reorder_peak */
+    memset(&comm->reorder_peak, 0, sizeof(comm->reorder_peak));
+    memset(&slot, 0, sizeof(slot));
+    slot.K = 32u;
+    slot.sys_bitmap = slot.inline_bitmap;
+    slot.tail_seen = true;
+    slot.tail_seen_ns = t0;
+    slot.sys_retx_requested = true;
+    slot.last_fb_ns = t0 + 250000ULL;
+    comm->peer_srtt_ns = 40000000ULL;
+    comm->prev_rx_poll_ns = t0 + 40250000ULL;
+    rx_record_port_arrival_skew(comm, &slot, 1u, 2u, t0 + 40250000ULL);
+    if (rx_reorder_peak_ns(comm, t0 + 40250000ULL) != 0u || slot.delay_port_mask != 0u) {
+        fprintf(stderr, "FAIL[rg5a]: SACK retx poisoned peak=%llu mask=0x%x\n",
+                (unsigned long long)rx_reorder_peak_ns(comm, t0 + 40250000ULL), slot.delay_port_mask);
+        ok = false;
+    }
+    /* multi-round SACK: late retx from SACK #1 arriving right after SACK #2 must not poison peak */
+    slot.last_fb_ns = t0 + 60250000ULL;
+    comm->prev_rx_poll_ns = t0 + 62250000ULL;
+    rx_record_port_arrival_skew(comm, &slot, 1u, 4u, t0 + 62250000ULL);
+    if (rx_reorder_peak_ns(comm, t0 + 62250000ULL) != 0u || slot.delay_port_mask != 0u) {
+        fprintf(stderr, "FAIL[rg5c]: multi-round SACK retx poisoned peak=%llu mask=0x%x\n",
+                (unsigned long long)rx_reorder_peak_ns(comm, t0 + 62250000ULL), slot.delay_port_mask);
+        ok = false;
+    }
+    slot.last_fb_ns = t0 + 250000ULL;
+    comm->prev_rx_poll_ns = t0 + 25000000ULL;
+    rx_record_port_arrival_skew(comm, &slot, 1u, 3u, t0 + 25000000ULL);
+    if (rx_reorder_peak_ns(comm, t0 + 25000000ULL) != 25000000ULL || slot.delay_port_mask != 0u) {
+        fprintf(stderr, "FAIL[rg5b]: post-SACK straggler peak=%llu mask=0x%x\n",
+                (unsigned long long)rx_reorder_peak_ns(comm, t0 + 25000000ULL), slot.delay_port_mask);
+        ok = false;
+    }
+
+    /* single-port low-RTT still records first_proactive_rx_ns before PKT_TAIL arrives */
+    memset(&comm->reorder_peak, 0, sizeof(comm->reorder_peak));
+    memset(&slot, 0, sizeof(slot));
+    comm->num_ports = 1u;
+    comm->peer_srtt_ns = 400000ULL;
+    slot.K = 16u;
+    slot.sys_bitmap = slot.inline_bitmap;
+    comm->prev_rx_poll_ns = t0;
+    rx_record_port_arrival_skew(comm, &slot, 0u, 16u, t0);
+    comm->prev_rx_poll_ns = t0 + 200000ULL;
+    rx_record_port_arrival_skew(comm, &slot, 0u, 15u, t0 + 200000ULL);
+    if (slot.first_proactive_rx_ns != t0 || rx_reorder_peak_ns(comm, t0 + 200000ULL) != 200000ULL) {
+        fprintf(stderr, "FAIL[rg5d]: single-port proactive_rx=%llu peak=%llu\n", (unsigned long long)slot.first_proactive_rx_ns,
+                (unsigned long long)rx_reorder_peak_ns(comm, t0 + 200000ULL));
+        ok = false;
+    }
+    comm->num_ports = 4u;
+
+    /* post-DONE late original records lag even when sub-threshold */
+    memset(&comm->reorder_peak, 0, sizeof(comm->reorder_peak));
+    comm->peer_srtt_ns = 40000000ULL;
+    comm->prev_rx_poll_ns = 0u;
+    comm->last_rx_poll_ns = t0 + 1500000ULL;
+    vxfec_recent_done_t *recent = record_missing_original(comm, 77u, 16u, 3u, 0u, 0u, 0u);
+    recent->ref_ns = t0;
+    (void)rx_record_post_done_arrival(comm, 77u, 1u, 3u, t0 + 1500000ULL);
+    if (rx_reorder_peak_ns(comm, t0 + 1500000ULL) != 1500000ULL) {
+        fprintf(stderr, "FAIL[rg6]: post-DONE sub-threshold peak=%llu\n",
+                (unsigned long long)rx_reorder_peak_ns(comm, t0 + 1500000ULL));
+        ok = false;
+    }
+    free(recent->missing_heap);
+    free(comm);
+    return ok;
+}
+
 int main(void)
 {
     if (!check_legacy_sliced_generation(8191u) || !check_legacy_sliced_generation(8192u) ||
@@ -2286,6 +2431,7 @@ int main(void)
     ok &= check_asymmetric_link_sim();
 #endif
     ok &= check_async_loss_reconciliation();
+    ok &= check_measured_reorder_grace();
     if (!ok) {
         fputs("FAIL: multipath pacer, feedback, skew, RTO probe, or link simulation invariants failed\n", stderr);
         return 1;

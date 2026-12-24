@@ -858,6 +858,12 @@ typedef struct {
     bool in_use;
 } vxfec_stage_slot_t;
 
+typedef struct {
+    uint64_t curr_max_ns;
+    uint64_t prev_max_ns;
+    uint64_t bucket_start_ns;
+} vxfec_reorder_peak_t;
+
 struct vxfec_recv_comm {
     uint32_t comm_magic;
     int comm_dev_idx;
@@ -886,6 +892,7 @@ struct vxfec_recv_comm {
     uint64_t peer_srtt_ns;
     uint64_t last_rx_poll_ns;
     uint64_t prev_rx_poll_ns;
+    vxfec_reorder_peak_t reorder_peak;
     vxfec_accept_node_t *accept_node;
     vxfec_tag_map_t tag_map;
     vxfec_abort_entry_t peer_aborts[VXFEC_ABORT_RING];
