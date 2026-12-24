@@ -495,6 +495,19 @@ void vxf_init_send_comm_pacer(vxfec_send_comm_t *sc, uint64_t now_ns)
             sc->pacer.cwnd_bytes = rmem_cwnd;
         if (rmem_cwnd * 2ULL < sc->pacer.max_cwnd_bytes)
             sc->pacer.max_cwnd_bytes = rmem_cwnd * 2ULL;
+        sc->pacer.target_cwnd_bytes = sc->pacer.cwnd_bytes;
+    } else if (is_ibv && !has_cwnd_ovr && max_rate_Bps < 2000000000ULL) {
+        uint64_t sim_delay_ns = vxf_sim_delay_ns();
+        uint64_t rtt_est_ns = (sim_delay_ns > 0u) ? (2ULL * sim_delay_ns)
+                              : ((sc->hs_rtt_ns > 0u) ? sc->hs_rtt_ns : 3000000ULL);
+        uint64_t bdp_bytes = (uint64_t)((double)max_rate_Bps * (double)(rtt_est_ns + target_qdelay_ns) * 1e-9);
+        if (bdp_bytes < 512ULL * 1024ULL)
+            bdp_bytes = 512ULL * 1024ULL;
+        if (bdp_bytes < sc->pacer.cwnd_bytes)
+            sc->pacer.cwnd_bytes = bdp_bytes;
+        if (bdp_bytes * 2ULL < sc->pacer.max_cwnd_bytes)
+            sc->pacer.max_cwnd_bytes = bdp_bytes * 2ULL;
+        sc->pacer.target_cwnd_bytes = sc->pacer.cwnd_bytes;
     }
     if (max_rate_Bps < 2000000000ULL) {
         uint64_t rate_burst = max_rate_Bps / 2000ULL;
@@ -731,7 +744,9 @@ static uint64_t rx_reorder_grace_ns(const vxfec_recv_comm_t *comm)
 
 static uint64_t rx_fb_cooldown_ns(const vxfec_recv_comm_t *comm)
 {
-    uint64_t srtt = (comm && comm->peer_srtt_ns > 0u) ? comm->peer_srtt_ns : 200000ULL;
+    if (!comm || comm->peer_srtt_ns == 0u)
+        return (comm && comm->num_ports > 1u) ? 1000000ULL : 300000ULL;
+    uint64_t srtt = comm->peer_srtt_ns;
     uint64_t hi = (srtt > 15000000ULL) ? 150000000ULL : 20000000ULL;
     return clamp_u64(srtt + (srtt >> 1u), 200000ULL, hi);
 }
@@ -2286,7 +2301,7 @@ static void tx_deactivate_slot(vxfec_send_comm_t *comm, vxfec_tx_slot_t *req, bo
     if (req->rdma_rep_sent > 0u) {
         /* quarantine released remote repair slots so late surplus writes cannot overwrite newer parity */
         uint64_t srtt_ns = comm->pacer.srtt_ns;
-        uint64_t q_ns = (srtt_ns > 500000ULL) ? (srtt_ns * 4ULL) : 2000000ULL;
+        uint64_t q_ns = clamp_u64(srtt_ns * 16ULL, 50000000ULL, 250000000ULL);
         uint64_t ready_at = mono_ns() + q_ns;
         for (uint32_t w = 0u; w < 4u; w++) {
             uint64_t m = req->rdma_rep_slot_mask[w];
